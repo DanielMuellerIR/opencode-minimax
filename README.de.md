@@ -238,6 +238,12 @@ alle vier für dich:
    `SIGHUP` oder ein bereits beendeter OpenCode-Elternprozess — entfernt der Wrapper übrige
    Nachfahren, bevor er die temporäre Konfiguration löscht.
 
+Bei aktiver Zeitüberwachung werden stdout und stderr getrennt und mit
+begrenztem Puffer weitergereicht. Erzwingt ein voller Puffer eine Lesepause,
+beginnt die Stillefrist mit dem Weiterlesen neu. Bei einem defekten Empfänger
+oder zwei Sekunden ohne Weitergabe endet der Lauf mit Status 74 ohne Neustart.
+Kann stderr die Diagnose nicht annehmen, versucht der Wrapper stdout. Bei `--timeout 0` gehen die Streams direkt an OpenCode.
+
 Das Ganze ist eine Python-Datei, die man in einem Rutsch liest.
 
 Die seltener benötigten Einstellungen haben eigene CLI-Schalter:

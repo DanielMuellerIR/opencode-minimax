@@ -22,14 +22,17 @@ Safety: OpenCode's `run` edits files under --dir WITHOUT asking. For read-only w
 (macOS) to confine writes to --dir at the OS level. Never point --dir at your home dir.
 """
 import argparse
+import codecs
 import json
 import os
+import queue
 import selectors
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -40,12 +43,53 @@ DEFAULT_MAX_OUTPUT = 16_384
 DEFAULT_TIMEOUT = 300
 DEFAULT_RETRIES = 0
 KEY_COMMAND_TIMEOUT = 30
+OUTPUT_STALL_SECONDS = 2.0
+OUTPUT_ERROR = 74
+OUTPUT_CHUNK = 65536
 DEFAULT_SYSTEM_PROMPT = os.path.join(_HERE, "system-prompt.md")
 DEFAULT_KEYCHAIN_SERVICE = "minimax-api-key"  # macOS Keychain fallback (see get_api_key)
 
 
-def log(msg):
-    print(msg, file=sys.stderr, flush=True)
+def _stream_fd(stream):
+    try:
+        return stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def log(msg, stream=None):
+    """Diagnostics must not hold up process or credential cleanup."""
+    stream = sys.stderr if stream is None else stream
+    fd = _stream_fd(stream)
+    result = []
+    if fd is None:
+        def write_notice():
+            try:
+                print(msg, file=stream, flush=True)
+                result.append(True)
+            except (AttributeError, OSError, ValueError):
+                pass
+    else:
+        # A daemon can block in the kernel without owning Python's buffered
+        # stdout or stderr lock. The descriptor belongs to that writer.
+        data = (msg + "\n").encode(getattr(stream, "encoding", None) or "utf-8", "replace")
+        try:
+            owned_fd = os.dup(fd)
+        except OSError:
+            return False
+
+        def write_notice():
+            try:
+                result.append(os.write(owned_fd, data) == len(data))
+            except OSError:
+                pass
+            finally:
+                os.close(owned_fd)
+
+    worker = threading.Thread(target=write_notice, daemon=True)
+    worker.start()
+    worker.join(0.2)
+    return bool(result and result[0])
 
 
 def uses_default_base_url(base_url):
@@ -244,31 +288,165 @@ def kill_process_group(proc, grace=5):
     log("process group still not gone after SIGKILL; continuing anyway")
 
 
-def _drain_ready(selector, sinks, seen, wait):
-    """Read every ready child pipe once; sink failures do not hide child progress."""
-    events = selector.select(wait)
-    for key, _mask in events:
-        fd = key.fd
+# The relay uses only its three inherited descriptors. Acknowledgements count
+# bytes written to the real destination, rather than bytes queued in a pipe.
+_OUTPUT_RELAY = """
+import os
+import select
+try:
+    while data := os.read(0, 4096):
+        while data:
+            try:
+                written = os.write(1, data)
+            except BlockingIOError:
+                # The destination may be nonblocking by its caller's choice.
+                # The supervisor still owns the deadline and can kill this relay.
+                select.select([], [1], [])
+                continue
+            os.write(2, written.to_bytes(4, "little"))
+            data = data[written:]
+except OSError:
+    raise SystemExit(1)
+"""
+
+
+class _OutputChannel:
+    """One bounded pipe plus at most one chunk pending in the supervisor."""
+
+    def __init__(self, stream, name):
+        self.name = name
+        self.pending = b""
+        self.paused_pipe = None
+        self.outstanding = 0
+        self.last_progress = None
+        self.closed_at = None
+        self.worker = None
+        if _stream_fd(stream) is not None:
+            # The relay can be killed while its destination is blocked. Only
+            # its private input is nonblocking, never the caller's descriptor.
+            self.worker = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", _OUTPUT_RELAY],
+                stdin=subprocess.PIPE, stdout=stream, stderr=subprocess.PIPE,
+                bufsize=0, env={},
+            )
+            self.writer = self.worker.stdin
+            os.set_blocking(self.worker.stderr.fileno(), False)
+        else:
+            # Keep redirected text/binary streams usable by Python callers.
+            read_fd, write_fd = os.pipe()
+            self.writer = os.fdopen(write_fd, "wb", buffering=0)
+            self.feedback = queue.Queue()
+            self.done = threading.Event()
+            self.error = None
+            threading.Thread(target=self._copy_to_stream, args=(read_fd, stream), daemon=True).start()
+        os.set_blocking(self.writer.fileno(), False)
+
+    def _copy_to_stream(self, read_fd, stream):
+        sink = getattr(stream, "buffer", stream)
+        decoder = codecs.getincrementaldecoder("utf-8")("replace") if sink is stream else None
         try:
-            chunk = os.read(fd, 65536)
-        except OSError:
-            selector.unregister(key.fileobj)
-            continue
+            with os.fdopen(read_fd, "rb", buffering=0) as source:
+                while chunk := source.read(OUTPUT_CHUNK):
+                    data = decoder.decode(chunk) if decoder is not None else chunk
+                    count = sink.write(data)
+                    if count is not None and count != len(data):
+                        raise OSError("short write")
+                    sink.flush()
+                    self.feedback.put(len(chunk))
+                if decoder is not None:
+                    sink.write(decoder.decode(b"", final=True))
+                    sink.flush()
+        except Exception as exc:
+            self.error = exc
+        finally:
+            self.done.set()
+
+    def submit(self, chunk):
+        if not self.outstanding:
+            self.last_progress = time.monotonic()
+        self.outstanding += len(chunk)
+        self.pending = chunk
+        self.pump()
+
+    def pump(self):
+        if not self.pending:
+            return
+        try:
+            written = os.write(self.writer.fileno(), self.pending)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            raise OSError(f"{self.name}: {exc}") from exc
+        self.pending = self.pending[written:]
+
+    def _acknowledged_bytes(self):
+        if self.worker is None:
+            count = 0
+            while True:
+                try:
+                    count += self.feedback.get_nowait()
+                except queue.Empty:
+                    return count
+        # The relay writes fixed four-byte records, atomically, on a private
+        # pipe. The read size is also a multiple of that record length.
+        try:
+            data = os.read(self.worker.stderr.fileno(), OUTPUT_CHUNK)
+        except BlockingIOError:
+            return 0
+        return sum(int.from_bytes(data[offset:offset + 4], "little")
+                   for offset in range(0, len(data), 4))
+
+    def check(self, now):
+        count = self._acknowledged_bytes()
+        if count:
+            self.outstanding -= count
+            self.last_progress = now
+        if self.worker is None:
+            if self.error is not None:
+                raise OSError(f"{self.name}: {self.error}")
+            finished = self.done.is_set()
+        else:
+            rc = self.worker.poll()
+            if rc is not None and rc != 0:
+                raise OSError(f"{self.name}: output relay exited with status {_normalise_returncode(rc)}")
+            finished = rc is not None
+        if self.outstanding and now - self.last_progress >= OUTPUT_STALL_SECONDS:
+            raise OSError(f"{self.name}: output destination stopped accepting data")
+        if not finished and not self.outstanding and self.closed_at is not None:
+            if now - self.closed_at >= OUTPUT_STALL_SECONDS:
+                raise OSError(f"{self.name}: output destination did not finish")
+        return finished and not self.outstanding
+
+    def close(self):
+        if self.closed_at is None:
+            self.writer.close()
+            self.closed_at = time.monotonic()
+
+    def stop(self):
+        self.close()
+        if self.worker is not None:
+            if self.worker.poll() is None:
+                self.worker.kill()
+            self.worker.wait()
+            self.worker.stderr.close()
+
+
+def _drain_ready(selector, seen, wait):
+    total = 0
+    for key, _mask in selector.select(wait):
+        pipe, channel = key.fileobj, key.data
+        chunk = os.read(key.fd, OUTPUT_CHUNK)
         if not chunk:
-            selector.unregister(key.fileobj)
+            selector.unregister(pipe)
             continue
         seen["at"] = time.monotonic()
         seen["any"] = True
-        target = sinks.get(fd)
-        if target is None:
-            continue                       # still drain and count output after EPIPE
-        sink, binary = target
-        try:
-            sink.write(chunk if binary else chunk.decode("utf-8", "replace"))
-            sink.flush()
-        except (OSError, ValueError):
-            sinks[fd] = None
-    return bool(events)
+        channel.submit(chunk)
+        total += len(chunk)
+        if channel.pending:
+            selector.unregister(pipe)
+            channel.paused_pipe = pipe
+    return total
 
 
 def _normalise_returncode(rc):
@@ -277,54 +455,98 @@ def _normalise_returncode(rc):
 
 
 def _one_attempt(cmd, env, timeout):
-    """Run OpenCode once. Returns (exit code, "did it produce any output?").
-
-    The exit code is None when the run was killed for staying silent for `timeout`
-    seconds; only then does the second value say whether output preceded the timeout.
-    The main thread polls both pipes, so inherited write descriptors in a background
-    descendant cannot strand a reader thread after OpenCode itself exits."""
-    proc = None
-    selector = None
+    """Return (exit code, produced output) with bounded downstream forwarding."""
+    proc = subprocess.Popen(cmd, env=env, start_new_session=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    channels = []
+    group_cleaned = False
+    rc = None
+    tail_remaining = 16 * OUTPUT_CHUNK
+    silent = False
+    failure = None
+    seen = {"at": time.monotonic(), "any": False}
     try:
-        proc = subprocess.Popen(cmd, env=env, start_new_session=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        selector = selectors.DefaultSelector()
-        seen = {"at": time.monotonic(), "any": False}
-        sinks = {}
-        for pipe, stream in ((proc.stdout, sys.stdout), (proc.stderr, sys.stderr)):
-            selector.register(pipe, selectors.EVENT_READ)
-            sink = getattr(stream, "buffer", stream)
-            sinks[pipe.fileno()] = (sink, sink is not stream)
-        while True:
-            _drain_ready(selector, sinks, seen, 0.2)
-            rc = proc.poll()
-            if rc is not None:
-                drain_deadline = time.monotonic() + 0.05
-                while (time.monotonic() < drain_deadline
-                       and _drain_ready(selector, sinks, seen, 0)):
-                    pass                   # forward bytes already buffered at normal exit
-                # A tool may have inherited this attempt's process group after OpenCode
-                # itself exited. It must not keep editing after we report completion.
-                kill_process_group(proc)
-                return _normalise_returncode(rc), None
-            if time.monotonic() - seen["at"] >= timeout:
-                kill_process_group(proc)
-                return None, seen["any"]
-    except BaseException:
-        # Ctrl-C, SIGTERM/SIGHUP (see install_termination_handlers) or an internal error:
-        # never leave OpenCode running behind our back.
-        if proc is not None:
+        with selectors.DefaultSelector() as selector:
+            for pipe, stream, name in ((proc.stdout, sys.stdout, "stdout"),
+                                       (proc.stderr, sys.stderr, "stderr")):
+                channel = _OutputChannel(stream, name)
+                channels.append(channel)
+                selector.register(pipe, selectors.EVENT_READ, channel)
+            while True:
+                was_backpressured = any(channel.paused_pipe is not None for channel in channels)
+                for channel in channels:
+                    channel.check(time.monotonic())
+                    if channel.paused_pipe is not None:
+                        channel.pump()
+                        if not channel.pending:
+                            selector.register(channel.paused_pipe, selectors.EVENT_READ, channel)
+                            channel.paused_pipe = None
+
+                pending = any(channel.pending for channel in channels)
+                # After the child exits, finish buffered output but do not
+                # remain attached to an escaped process that owns a write end.
+                if rc is not None and ((not selector.get_map() and not pending) or tail_remaining <= 0):
+                    break
+                received = _drain_ready(selector, seen, 0.02 if pending else 0.05)
+                if rc is not None:
+                    tail_remaining -= received
+                    if not received and not pending:
+                        break
+                else:
+                    rc = proc.poll()
+                    if rc is not None:
+                        # Descendants must stop even if they inherited a child pipe.
+                        kill_process_group(proc)
+                        group_cleaned = True
+                    else:
+                        now = time.monotonic()
+                        # A full relay pipe can suspend reads from the child.
+                        # Restart the silence clock even on the iteration that
+                        # resumes reading. The sink keeps its own progress limit.
+                        if was_backpressured or any(channel.paused_pipe is not None for channel in channels):
+                            seen["at"] = now
+                        elif now - seen["at"] >= timeout:
+                            silent = True
+                            break
+
+        if silent:
             kill_process_group(proc)
-        raise
+            group_cleaned = True
+        # Resolve one final bounded flush before reporting success or silence.
+        for channel in channels:
+            if not channel.pending:
+                channel.close()
+        # No global flush deadline: a slow reader may keep making progress.
+        while True:
+            unfinished = []
+            for channel in channels:
+                if channel.pending:
+                    channel.pump()
+                    if not channel.pending:
+                        channel.close()
+                if not channel.check(time.monotonic()):
+                    unfinished.append(channel.name)
+            if not unfinished:
+                break
+            time.sleep(0.02)
+    except OSError as exc:
+        failure = exc
     finally:
-        if selector is not None:
-            selector.close()
-        if proc is not None:
-            for pipe in (proc.stdout, proc.stderr):
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
+        if not group_cleaned:
+            kill_process_group(proc)
+        for channel in channels:
+            channel.stop()
+        proc.stdout.close()
+        proc.stderr.close()
+
+    if failure is not None:
+        message = f"ERROR: could not forward process output: {failure} (exit {OUTPUT_ERROR})"
+        if not log(message):
+            log(message, stream=sys.stdout)
+        return OUTPUT_ERROR, None
+    if silent:
+        return None, seen["any"]
+    return _normalise_returncode(rc), None
 
 
 def run_with_timeout(cmd, env, timeout, retries):

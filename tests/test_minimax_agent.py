@@ -7,6 +7,7 @@ import re
 import shlex
 import signal
 import stat
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,6 +64,14 @@ def _own_pids(marker):
             continue
         result.append(pid)
     return result
+
+
+def _pid_exists(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def _kill_own(marker):
@@ -525,16 +534,121 @@ class TimeoutSemanticsTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn(b"working", err.buffer.getvalue())
 
-    def test_broken_output_sink_does_not_create_a_false_silence_timeout(self):
-        body = (
-            "import sys, time\n"
-            "for _ in range(8):\n"
-            "    sys.stdout.write('working\\n'); sys.stdout.flush(); time.sleep(0.25)\n"
-        )
-        with mock.patch.object(minimax_agent.sys, "stdout", _BrokenStream()):
-            rc = minimax_agent.run_with_timeout(self._helper(body), os.environ.copy(), 1, 0)
+    def test_broken_output_sink_reports_a_channel_error_instead_of_retrying(self):
+        with mock.patch.object(minimax_agent.sys, "stdout", _BrokenStream()), \
+                mock.patch.object(minimax_agent.sys, "stderr", io.StringIO()) as err:
+            rc = minimax_agent.run_with_timeout(
+                self._helper("print('working', flush=True)"), os.environ.copy(), 1, 1
+            )
 
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 74)
+        self.assertIn("stdout: synthetic closed sink", err.getvalue())
+        self.assertNotIn("retrying", err.getvalue())
+
+    def test_os_pipe_without_reader_returns_a_channel_error_on_either_stream(self):
+        driver = ("import minimax_agent as m, os, sys; "
+                  "m.install_termination_handlers(); "
+                  "raise SystemExit(m.run_with_timeout([sys.executable, '-c', sys.argv[1], sys.argv[2]], "
+                  "os.environ, 10, 0))")
+        code = "import os,sys,time; os.write(int(sys.argv[1]), b'x' * (4 << 20)); time.sleep(20)"
+        for fd, taking_output, diagnostic in (("1", "stdout", "stderr"), ("2", "stderr", "stdout")):
+            with self.subTest(fd=fd), subprocess.Popen(
+                self._helper(driver) + [code, fd], cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            ) as supervisor:
+                try:
+                    # No communicate() before wait: the kernel pipe really fills.
+                    self.assertEqual(supervisor.wait(timeout=8), 74)
+                    self.assertIn(f"{taking_output}:".encode(), getattr(supervisor, diagnostic).read())
+                finally:
+                    if supervisor.poll() is None:
+                        # Give the wrapper a chance to clean up its separately grouped child.
+                        supervisor.terminate()
+                        try:
+                            supervisor.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            supervisor.kill()
+
+    def test_short_output_stall_is_reported_while_the_other_stream_keeps_working(self):
+        driver = ("import minimax_agent as m, os, sys; "
+                  "m.install_termination_handlers(); "
+                  "raise SystemExit(m.run_with_timeout([sys.executable, '-c', sys.argv[1]], os.environ, 10, 0))")
+        code = ("import os,time\n"
+                "os.write(1, b'one short message')\n"
+                "for _ in range(100):\n"
+                "    os.write(2, b'.'); time.sleep(.1)\n")
+        reader, writer = os.pipe()
+        try:
+            os.set_blocking(writer, False)
+            while True:
+                try:
+                    os.write(writer, b'x' * 4096)
+                except BlockingIOError:
+                    break
+            os.set_blocking(writer, True)
+            result = subprocess.run(
+                self._helper(driver) + [code], cwd=REPO, stdout=writer, stderr=subprocess.PIPE, timeout=8
+            )
+            self.assertEqual(result.returncode, 74)
+            self.assertIn(b"stdout: output destination stopped accepting data", result.stderr)
+        finally:
+            os.close(writer)
+            os.close(reader)
+
+    def _output_after_delayed_read(self, *, timeout, wait_before_reading, nonblocking):
+        driver = (
+            "import minimax_agent as m, os, sys\n"
+            "m.install_termination_handlers()\n"
+            "code, started, timeout, mode = sys.argv[1:]\n"
+            "blocking = mode == 'blocking'\n"
+            "os.set_blocking(1, blocking)\n"
+            "rc = m.run_with_timeout([sys.executable, '-c', code, started], os.environ, int(timeout), 0)\n"
+            "assert os.get_blocking(1) == blocking\n"
+            "raise SystemExit(rc)\n"
+        )
+        code = ("import pathlib,sys; pathlib.Path(sys.argv[1]).touch(); "
+                "sys.stdout.buffer.write(bytes(range(256)) * 8192); "
+                "sys.stderr.write('finished\\n'); raise SystemExit(7)")
+        with tempfile.TemporaryDirectory(prefix="opencode_minimax_delayed_reader_") as td:
+            started = Path(td) / "child-started"
+            with subprocess.Popen(
+                self._helper(driver) + [code, str(started), str(timeout), "nonblocking" if nonblocking else "blocking"],
+                cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as supervisor:
+                try:
+                    _wait_until(lambda: started.exists() or supervisor.poll() is not None, 5)
+                    if supervisor.poll() is not None and not started.exists():
+                        self.fail(f"Hilfsprozess startete nicht: {supervisor.stderr.read()!r}")
+                    self.assertTrue(started.exists(), "Hilfsprozess startete nicht")
+                    time.sleep(wait_before_reading)
+                    stdout, stderr = supervisor.communicate(timeout=8)
+                    self.assertEqual(supervisor.returncode, 7, stderr)
+                    self.assertEqual(stdout, bytes(range(256)) * 8192)
+                    self.assertEqual(stderr, b"finished\n")
+                finally:
+                    if supervisor.poll() is None:
+                        supervisor.terminate()
+                        try:
+                            supervisor.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            supervisor.kill()
+
+    def test_child_silence_clock_waits_for_backpressured_output(self):
+        self._output_after_delayed_read(timeout=1, wait_before_reading=1.5, nonblocking=False)
+
+    def test_nonblocking_destination_recovers_after_pipe_capacity_returns(self):
+        self._output_after_delayed_read(timeout=5, wait_before_reading=0.4, nonblocking=True)
+
+    def test_normal_os_pipes_preserve_bytes_and_child_status(self):
+        code = ("import os; "
+                "os.write(1, bytes(range(256)) * 8192); "
+                "os.write(2, b'stderr\\x00' * 65536); "
+                "raise SystemExit(7)")
+        driver = ("import minimax_agent as m, os, sys; "
+                  "raise SystemExit(m.run_with_timeout([sys.executable, '-c', sys.argv[1]], os.environ, 5, 0))")
+        result = subprocess.run(self._helper(driver) + [code], cwd=REPO, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 7, result.stderr[-1000:])
+        self.assertEqual(result.stdout, bytes(range(256)) * 8192)
+        self.assertEqual(result.stderr, b"stderr\x00" * 65536)
 
     def test_text_only_output_stream_does_not_orphan_the_child(self):
         with mock.patch.object(minimax_agent.sys, "stdout", io.StringIO()) as out:
@@ -548,12 +662,17 @@ class TimeoutSemanticsTests(unittest.TestCase):
     def test_normal_exit_does_not_wait_for_inherited_pipe_descriptors(self):
         marker = _marker()
         pidfile = _pid_file(marker + "-background")
+        background = ("import os,sys,time; "
+                      "open(sys.argv[1], 'w').write(str(os.getpid())); "
+                      "os.write(int(sys.argv[2]), b'1'); time.sleep(60)")
         body = (
-            "import subprocess, sys\n"
-            "subprocess.Popen([sys.executable, '-c', "
-            "'import os,sys,time; open(sys.argv[1], \\\"w\\\").write(str(os.getpid())); "
-            "time.sleep(60)', %r])\n"
-            "print('parent done', flush=True)\n" % str(pidfile)
+            "import os, subprocess, sys\n"
+            "reader, writer = os.pipe()\n"
+            "subprocess.Popen([sys.executable, '-c', %r, %r, str(writer)], pass_fds=(writer,))\n"
+            "os.close(writer)\n"
+            "assert os.read(reader, 1) == b'1'\n"
+            "os.close(reader)\n"
+            "print('parent done', flush=True)\n" % (background, str(pidfile))
         )
         started = time.monotonic()
         try:
@@ -564,8 +683,10 @@ class TimeoutSemanticsTests(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertLess(time.monotonic() - started, 2)
-            self.assertTrue(_wait_until(lambda: not _own_pids(marker), 5),
-                            "Enkelprozess lief nach normalem Ende weiter")
+            pid = int(pidfile.read_text(encoding="ascii"))
+            self.assertGreater(pid, 0)
+            self.assertTrue(_wait_until(lambda: not _pid_exists(pid), 5),
+                            f"Enkelprozess {pid} lief nach normalem Ende weiter")
         finally:
             _kill_own(marker)
 
@@ -901,6 +1022,42 @@ class ExampleScriptTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("could not determine", proc.stderr)
         self.assertFalse(capture.exists(), "agent started after platform detection failed")
+
+    def test_review_reports_worktree_removal_failure_and_preserves_run_status(self):
+        for review_status, remove_fails, expected in ((0, False, 0), (0, True, 1), (23, True, 23)):
+            with self.subTest(review_status=review_status, remove_fails=remove_fails), \
+                    tempfile.TemporaryDirectory(prefix="opencode_minimax_review_script_") as td:
+                repo = Path(td) / "repo"
+                repo.mkdir()
+                subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+                subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test",
+                                "-c", "user.email=test@example.invalid", "commit", "-qm", "base",
+                                "--allow-empty"], check=True)
+                env, capture = self._fake_path(td, python_rc=review_status)
+                env.update(TMPDIR=td, FAKE_REAL_GIT=shutil.which("git"))
+                if remove_fails:
+                    fake_git = Path(td) / "fake-bin/git"
+                    fake_git.write_text(
+                        '#!/bin/sh\n'
+                        'if [ "${3:-}" = worktree ] && [ "${4:-}" = remove ]; then\n'
+                        '  echo "synthetic Git remove failure" >&2; exit 42\n'
+                        'fi\n'
+                        'exec "$FAKE_REAL_GIT" "$@"\n'
+                    )
+                    fake_git.chmod(0o755)
+                proc = subprocess.run(
+                    [str(REPO / "examples/review-repo.sh"), str(repo)],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                args = capture.read_text(encoding="utf-8").splitlines()
+                worktree = Path(args[args.index("--dir") + 1])
+                self.assertEqual(proc.returncode, expected, proc.stderr)
+                if remove_fails:
+                    self.assertIn("synthetic Git remove failure", proc.stderr)
+                    self.assertIn(str(worktree), proc.stderr)
+                    self.assertTrue(worktree.is_dir())
+                else:
+                    self.assertFalse(worktree.parent.exists())
 
     def test_fix_example_keeps_and_reports_partial_work_after_timeout(self):
         with tempfile.TemporaryDirectory(prefix="opencode_minimax_fix_script_") as td:

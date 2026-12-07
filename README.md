@@ -225,6 +225,13 @@ real cause is the setup. `minimax_agent.py` handles all four for you:
    `SIGTERM`, `SIGHUP`, or even an exited OpenCode parent — removes remaining descendants
    before the temporary config is removed.
 
+When timeout supervision is enabled, stdout and stderr have separate, bounded
+forwarding. When a full buffer stops reads from the child, the silence timer
+starts again when reads resume. A broken destination or two seconds without
+forwarding progress ends the run with exit code 74 and no retry. If stderr
+cannot receive the diagnostic, the wrapper tries stdout.
+With `--timeout 0`, standard streams connect directly to OpenCode.
+
 The whole thing is one Python file that you can read in one sitting.
 
 The less common controls are explicit CLI flags:

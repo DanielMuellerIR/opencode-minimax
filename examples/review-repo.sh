@@ -25,12 +25,31 @@ if [ -n "$(git -C "$repo" status --porcelain)" ]; then
   echo "ERROR: the source repository has uncommitted changes; commit them first" >&2
   exit 2
 fi
-wt="$(mktemp -d)/wt"
+scratch="$(mktemp -d)"
+wt="$scratch/wt"
 work="$wt"
-# Always remove the registered throwaway worktree, even on error or Ctrl-C. The trap is
-# installed before `worktree add`, so an abort immediately after registration is covered.
-trap 'git -C "$repo" worktree remove --force "$wt" 2>/dev/null || true' EXIT
+registered=0
+cleanup_worktree() {
+  local status=$?
+  trap - EXIT
+  if [ "$registered" -eq 1 ] || [ -e "$wt/.git" ] ||
+     git -C "$repo" worktree list --porcelain | grep -Fxq "worktree $wt"; then
+    if ! git -C "$repo" worktree remove --force "$wt"; then
+      printf 'ERROR: could not remove review worktree: %s\n' "$wt" >&2
+      if [ "$status" -eq 0 ]; then status=1; fi
+      exit "$status"
+    fi
+  fi
+  if ! rmdir "$scratch"; then
+    printf 'ERROR: could not remove review work directory: %s\n' "$scratch" >&2
+    if [ "$status" -eq 0 ]; then status=1; fi
+  fi
+  exit "$status"
+}
+# Install before worktree add, so partial registration is covered as well.
+trap cleanup_worktree EXIT
 git -C "$repo" worktree add -f "$wt" HEAD >/dev/null
+registered=1
 trusted_git_dir="$(git -C "$repo" rev-parse --absolute-git-dir)"
 base_commit="$(git -C "$repo" rev-parse HEAD)"
 
