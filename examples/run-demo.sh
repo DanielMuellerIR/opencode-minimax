@@ -32,7 +32,7 @@ run_agent_supervised --dir "$work" "$task"
 echo
 
 echo "== the change the agent made =="
-show_worktree_changes
+show_worktree_changes "$trusted_git_dir" "$work" "$base_commit"
 echo
 
 echo "This outer demo has not executed the generated code yet."

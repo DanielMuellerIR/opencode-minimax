@@ -32,7 +32,7 @@ elif [ "$rc" -ne 0 ]; then
   echo "The agent exited with code $rc; the worktree is retained for inspection."
 fi
 echo "== review this diff; if good, commit it here and cherry-pick that commit =="
-show_worktree_changes
+show_worktree_changes "$trusted_git_dir" "$work" "$base_commit"
 echo
 echo "Worktree: $wt"
 echo "Remove it with:  git -C '$repo' worktree remove --force '$wt'"

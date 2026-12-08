@@ -167,16 +167,16 @@ class ApiKeyResolutionTests(unittest.TestCase):
 
     def test_key_command_timeout_is_a_hard_failure(self):
         proc = mock.Mock()
-        proc.communicate.side_effect = [
-            subprocess.TimeoutExpired("provider-key-helper", 30), ("", "")
-        ]
+        proc.communicate.side_effect = subprocess.TimeoutExpired("provider-key-helper", 30)
         with mock.patch.object(minimax_agent.subprocess, "Popen", return_value=proc):
             with mock.patch.object(minimax_agent, "kill_process_group") as kill_group:
                 key = minimax_agent.get_api_key("provider-key-helper")
 
         self.assertIsNone(key)
         kill_group.assert_called_once_with(proc)
-        self.assertEqual(proc.communicate.call_count, 2)
+        proc.communicate.assert_called_once_with(timeout=minimax_agent.KEY_COMMAND_TIMEOUT)
+        proc.stdout.close.assert_called_once()
+        proc.stderr.close.assert_called_once()
 
     def test_key_command_timeout_kills_its_descendants(self):
         marker = _marker()
@@ -243,6 +243,21 @@ class ApiKeyResolutionTests(unittest.TestCase):
             text=True,
             timeout=minimax_agent.KEY_COMMAND_TIMEOUT,
         )
+
+    def test_keychain_rejects_failed_lookup_or_malformed_output(self):
+        for rc, output in (
+            (1, "synthetic-token\n"),
+            (0, "header\nsynthetic-token\n"),
+            (0, "synthetic-token\x01\n"),
+        ):
+            with self.subTest(rc=rc), mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(minimax_agent.sys, "platform", "darwin"), \
+                    mock.patch.object(minimax_agent, "get_keychain_account", return_value="fixture"), \
+                    mock.patch.object(minimax_agent.subprocess, "run",
+                                      return_value=subprocess.CompletedProcess([], rc, output, "")), \
+                    mock.patch.object(minimax_agent.sys, "stderr", io.StringIO()) as error:
+                self.assertIsNone(minimax_agent.get_api_key(None))
+                self.assertNotIn("synthetic-token", error.getvalue())
 
     def test_keychain_lookup_timeout_has_no_traceback(self):
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -332,16 +347,51 @@ class TemporaryConfigTests(_RunStubMixin, unittest.TestCase):
             def inspect_run(_cmd, env, _timeout, _retries):
                 cfg = Path(env["OPENCODE_CONFIG"])
                 runtime = Path(env["XDG_DATA_HOME"]).parent
-                (runtime / "state").mkdir(parents=True)
-                (runtime / "state" / "child-data").write_text("leftover")
+                (runtime / "state" / "read-only" / "child").mkdir(parents=True)
+                (runtime / "state" / "read-only" / "child" / "data").write_text("leftover")
+                external = Path(td) / "outside"
+                external.mkdir(mode=0o755)
+                (runtime / "state" / "link").symlink_to(external, target_is_directory=True)
+                os.chmod(runtime / "state" / "read-only", 0o500)
                 os.chmod(runtime / "state", 0)
                 os.chmod(runtime, 0)
                 os.chmod(cfg.parent, 0)
                 return 0
 
             result = self._run_with_stub(td, inspect_run)
+            self.assertEqual(stat.S_IMODE((Path(td) / "outside").stat().st_mode), 0o755)
 
         self.assertEqual(result, 0)
+
+    def test_linux_unreadable_directory_is_reopened_via_its_pinned_descriptor(self):
+        path_flag = getattr(os, "O_PATH", 0x200000)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with mock.patch.object(minimax_agent.sys, "platform", "linux"), \
+                mock.patch.object(os, "O_PATH", path_flag, create=True), \
+                mock.patch.object(os, "open", side_effect=[PermissionError(), 90, 91]) as open_fd, \
+                mock.patch.object(os, "chmod") as chmod, mock.patch.object(os, "fchmod") as fchmod, \
+                mock.patch.object(os, "close") as close:
+            with minimax_agent._writable_directory("private", 42) as fd:
+                self.assertEqual(fd, 91)
+            self.assertEqual(open_fd.call_args_list, [
+                mock.call("private", flags, dir_fd=42),
+                mock.call("private", path_flag | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=42),
+                mock.call(".", flags, dir_fd=90),
+            ])
+            chmod.assert_called_once_with("/proc/self/fd/90", 0o700)
+            fchmod.assert_called_once_with(91, 0o700)
+            self.assertEqual(close.call_args_list, [mock.call(90), mock.call(91)])
+
+    def test_credential_is_unlinked_even_when_runtime_removal_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "run"
+            home.mkdir()
+            (home / "config.json").write_text("synthetic-token")
+            with mock.patch.object(minimax_agent.shutil, "rmtree",
+                                   side_effect=PermissionError("runtime unavailable")):
+                self.assertFalse(minimax_agent.remove_temp_home(home))
+            self.assertFalse((home / "config.json").exists())
+            self.assertTrue(home.is_dir())
 
     def test_cleanup_failure_changes_a_successful_run_to_an_error(self):
         real_remove = minimax_agent.remove_temp_home
@@ -649,6 +699,90 @@ class TimeoutSemanticsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 7, result.stderr[-1000:])
         self.assertEqual(result.stdout, bytes(range(256)) * 8192)
         self.assertEqual(result.stderr, b"stderr\x00" * 65536)
+
+    def test_binary_stream_without_fileno_preserves_bytes(self):
+        with mock.patch.object(minimax_agent.sys, "stdout", io.BytesIO()) as out, \
+                mock.patch.object(minimax_agent.sys, "stderr", io.BytesIO()) as err:
+            rc = minimax_agent.run_with_timeout(
+                self._helper("import os; os.write(1, bytes([255])); os.write(2, bytes([0, 254]))"),
+                os.environ.copy(), 2, 0,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue(), b"\xff")
+        self.assertEqual(err.getvalue(), b"\x00\xfe")
+
+    def test_relay_acknowledgements_have_a_dedicated_descriptor(self):
+        with tempfile.TemporaryFile() as sink:
+            worker = mock.Mock(stdin=tempfile.TemporaryFile())
+            worker.poll.return_value = 0
+
+            def launch(_argv, *, pass_fds, stderr, **_kwargs):
+                self.assertEqual(stderr, subprocess.DEVNULL)
+                (write_fd,) = pass_fds
+                self.assertGreater(write_fd, 2)
+                os.write(write_fd, (3).to_bytes(4, "little"))
+                return worker
+
+            with mock.patch.object(minimax_agent.subprocess, "Popen", side_effect=launch):
+                channel = minimax_agent._OutputChannel(sink, "test")
+            try:
+                self.assertEqual(channel._acknowledged_bytes(), 3)
+            finally:
+                channel.stop()
+
+    def test_direct_output_registers_the_process_before_a_pending_signal(self):
+        proc = mock.Mock()
+
+        def launch(*_args, **_kwargs):
+            signal.raise_signal(signal.SIGTERM)
+            return proc
+
+        previous = minimax_agent.install_termination_handlers()
+        try:
+            with mock.patch.object(minimax_agent.subprocess, "Popen", side_effect=launch), \
+                    mock.patch.object(minimax_agent, "kill_process_group") as kill_group, \
+                    self.assertRaises(SystemExit) as failure:
+                minimax_agent.run_with_timeout(["synthetic-helper"], {}, 0, 0)
+        finally:
+            minimax_agent.restore_termination_handlers(previous)
+
+        self.assertEqual(failure.exception.code, 143)
+        kill_group.assert_called_once_with(proc)
+        proc.wait.assert_not_called()
+
+    def test_second_signal_does_not_skip_escalation_or_pipe_cleanup(self):
+        proc = mock.Mock(pid=1234)
+        channels = [mock.Mock(paused_pipe=None, pending=b"") for _ in range(2)]
+        signals = []
+
+        def send_signal(_pgid, sig):
+            signals.append(sig)
+            if sig == signal.SIGTERM:
+                signal.raise_signal(signal.SIGTERM)
+
+        selector = mock.MagicMock()
+        selector.__enter__.return_value.select.side_effect = SystemExit(130)
+        previous = minimax_agent.install_termination_handlers()
+        kill_group = minimax_agent.kill_process_group
+        try:
+            with mock.patch.object(minimax_agent.subprocess, "Popen", return_value=proc), \
+                    mock.patch.object(minimax_agent, "_OutputChannel", side_effect=channels), \
+                    mock.patch.object(minimax_agent.selectors, "DefaultSelector", return_value=selector), \
+                    mock.patch.object(minimax_agent.os, "killpg", side_effect=send_signal), \
+                    mock.patch.object(minimax_agent, "kill_process_group",
+                                      side_effect=lambda proc: kill_group(proc, grace=0)), \
+                    mock.patch.object(minimax_agent, "log"), self.assertRaises(SystemExit) as failure:
+                minimax_agent._one_attempt(["synthetic-helper"], {}, 1)
+        finally:
+            minimax_agent.restore_termination_handlers(previous)
+
+        self.assertEqual(failure.exception.code, 130)
+        self.assertEqual(signals, [0, signal.SIGTERM, signal.SIGKILL])
+        for channel in channels:
+            channel.stop.assert_called_once()
+        proc.stdout.close.assert_called_once()
+        proc.stderr.close.assert_called_once()
 
     def test_text_only_output_stream_does_not_orphan_the_child(self):
         with mock.patch.object(minimax_agent.sys, "stdout", io.StringIO()) as out:
@@ -1059,6 +1193,41 @@ class ExampleScriptTests(unittest.TestCase):
                 else:
                     self.assertFalse(worktree.parent.exists())
 
+    def test_partial_review_worktree_is_removed_using_its_physical_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            physical = root / "physical"
+            physical.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(physical, target_is_directory=True)
+            env, capture = self._fake_path(root)
+            env.update(FIXTURE_ALIAS=str(alias), FIXTURE_PHYSICAL=str(physical))
+            bin_dir = root / "fake-bin"
+            (bin_dir / "mktemp").write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$FIXTURE_ALIAS"\n'
+            )
+            (bin_dir / "git").write_text(
+                '#!/bin/sh\n'
+                'case "$3:$4" in\n'
+                'status:--porcelain) exit 0;;\n'
+                'worktree:add) exit 37;;\n'
+                'worktree:list) printf "worktree %s/wt\\n" "$FIXTURE_PHYSICAL";\n'
+                '  yes "worktree /unrelated" | head -n 9000;;\n'
+                'worktree:remove) [ "$6" = "$FIXTURE_PHYSICAL/wt" ] || exit 41;\n'
+                '  printf "removed\\n" > "$FAKE_CAPTURE";;\n'
+                '*) exit 42;;\n'
+                'esac\n'
+            )
+            for helper in ("git", "mktemp"):
+                (bin_dir / helper).chmod(0o755)
+            proc = subprocess.run(
+                [str(REPO / "examples/review-repo.sh"), str(root)],
+                env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(proc.returncode, 37, proc.stderr)
+            self.assertEqual(capture.read_text(), "removed\n")
+            self.assertFalse(physical.exists())
+
     def test_fix_example_keeps_and_reports_partial_work_after_timeout(self):
         with tempfile.TemporaryDirectory(prefix="opencode_minimax_fix_script_") as td:
             repo = Path(td) / "repo"
@@ -1108,6 +1277,28 @@ class ExampleScriptTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 2)
             self.assertIn("uncommitted changes", proc.stderr)
             self.assertFalse(capture.exists(), "agent launcher ran despite dirty source")
+
+    def test_review_status_reports_ignored_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / ".gitignore").write_text("*.tmp\ncache/\n")
+            subprocess.run(["git", "-C", str(root), "add", ".gitignore"], check=True)
+            subprocess.run([
+                "git", "-C", str(root), "-c", "user.name=Test",
+                "-c", "user.email=test@example.invalid", "commit", "-qm", "base",
+            ], check=True)
+            base = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+            (root / "notes.tmp").write_text("temporary notes")
+            (root / "cache").mkdir()
+            (root / "cache" / "notes.txt").write_text("temporary notes in an ignored directory")
+            status = subprocess.run([
+                sys.executable, str(REPO / "examples/_show-worktree-changes.py"),
+                "--git-dir", str(root / ".git"), "--work-tree", str(root), "--base", base,
+            ], capture_output=True, text=True, timeout=10, check=True)
+
+        self.assertIn('"!! notes.tmp"', status.stdout)
+        self.assertIn('"!! cache/notes.txt"', status.stdout)
 
     def test_trusted_change_view_ignores_replaced_dot_git_and_lists_untracked_files(self):
         helper = REPO / "examples/_show-worktree-changes.py"
@@ -1167,7 +1358,12 @@ class ExampleScriptTests(unittest.TestCase):
         self.assertIn('"GIT_OPTIONAL_LOCKS": "0"', helper_text)
         self.assertNotIn("env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE", helper_text)
 
-    def test_supervisor_forwards_sigterm_to_the_agent_child(self):
+    def test_supervisor_forwards_abort_to_the_agent_child(self):
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signum=signum):
+                self._check_supervised_abort(signum)
+
+    def _check_supervised_abort(self, signum):
         marker = _marker()
         pidfile = _pid_file(marker)
         try:
@@ -1190,12 +1386,12 @@ class ExampleScriptTests(unittest.TestCase):
                 proc = subprocess.Popen([str(driver)])
                 self.assertTrue(_wait_until(lambda: _own_pids(marker), 10),
                                 "Hilfsprozess startete nicht")
-                proc.send_signal(signal.SIGTERM)
+                proc.send_signal(signum)
                 proc.wait(timeout=10)
 
-                self.assertEqual(proc.returncode, 143)
+                self.assertEqual(proc.returncode, 128 + signum)
                 self.assertTrue(_wait_until(lambda: not _own_pids(marker), 5),
-                                "Hilfsprozess lief nach SIGTERM weiter")
+                                "Hilfsprozess lief nach dem Abbruch weiter")
         finally:
             _kill_own(marker)
 

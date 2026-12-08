@@ -190,7 +190,7 @@ bereits für dich:
 - **Prüfe die vollständige Änderung, bevor du sie behältst oder ausführst.** Fix- und
   Demo-Skript vergleichen alle getrackten Dateien mit dem vor dem Lauf erfassten Basisstand,
   deaktivieren externe Diffs und Textkonvertierung, ignorieren die beschreibbare `.git`-Datei
-  des Worktrees und listen ungetrackte Dateien in einem maschinenlesbaren Statusblock.
+  des Worktrees und listen ungetrackte und ignorierte Pfade in einem maschinenlesbaren Statusblock.
   Behandle den Assistenten als schnellen, fähigen Helfer, dessen Arbeit du prüfst — nicht als
   Orakel.
 - `--dir` niemals auf dein Home-Verzeichnis oder einen breiten Pfad zeigen lassen.

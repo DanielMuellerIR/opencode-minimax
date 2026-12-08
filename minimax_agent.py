@@ -23,6 +23,8 @@ Safety: OpenCode's `run` edits files under --dir WITHOUT asking. For read-only w
 """
 import argparse
 import codecs
+import contextlib
+import io
 import json
 import os
 import queue
@@ -65,7 +67,11 @@ def log(msg, stream=None):
     if fd is None:
         def write_notice():
             try:
-                print(msg, file=stream, flush=True)
+                if isinstance(stream, (io.BufferedIOBase, io.RawIOBase)):
+                    stream.write((msg + "\n").encode("utf-8", "replace"))
+                    stream.flush()
+                else:
+                    print(msg, file=stream, flush=True)
                 result.append(True)
             except (AttributeError, OSError, ValueError):
                 pass
@@ -106,6 +112,18 @@ def get_keychain_account():
         return (os.environ.get("USER") or "").strip()
 
 
+def _key_from_output(stdout, source):
+    lines = [line.strip(" ") for line in (stdout or "").split("\n") if line.strip(" ")]
+    if len(lines) != 1:
+        log(f"ERROR: {source} must print exactly one non-empty line; got {len(lines)}")
+        return None
+    key = lines[0]
+    if any(ord(char) < 32 or ord(char) == 127 for char in key):
+        log(f"ERROR: {source} output contains a control character")
+        return None
+    return key
+
+
 def get_api_key(key_command, base_url=DEFAULT_BASE_URL):
     """Return the API key, trying three sources in order:
 
@@ -122,37 +140,35 @@ def get_api_key(key_command, base_url=DEFAULT_BASE_URL):
     if key_command:
         proc = None
         try:
-            proc = subprocess.Popen(
-                key_command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, start_new_session=True,
-            )
+            with _defer_termination_signals():
+                proc = subprocess.Popen(
+                    key_command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, start_new_session=True,
+                )
             stdout, _stderr = proc.communicate(timeout=KEY_COMMAND_TIMEOUT)
         except subprocess.TimeoutExpired:
             kill_process_group(proc)
-            proc.communicate()
             log("ERROR: key-command did not finish within %d seconds" % KEY_COMMAND_TIMEOUT)
             return None
-        except OSError as exc:
-            log("ERROR: could not start key-command: %s" % exc)
+        except (OSError, UnicodeError):
+            if proc is not None:
+                kill_process_group(proc)
+            log("ERROR: could not read key-command output")
             return None
         except BaseException:
             if proc is not None:
                 kill_process_group(proc)
             raise
+        finally:
+            if proc is not None:
+                with _defer_termination_signals():
+                    proc.stdout.close()
+                    proc.stderr.close()
         if proc.returncode != 0:
-            # Credential helpers may put the key itself into diagnostics. Their stderr is
-            # captured so it cannot leak into this wrapper's terminal or caller logs.
+            # Credential helpers may put the key itself into diagnostics.
             log("ERROR: key-command failed with exit code %d" % proc.returncode)
             return None
-        lines = [line.strip() for line in (stdout or "").splitlines() if line.strip()]
-        if len(lines) != 1:
-            log("ERROR: key-command must print exactly one non-empty line; got %d" % len(lines))
-            return None
-        key = lines[0]
-        if any(ord(char) < 32 or ord(char) == 127 for char in key):
-            log("ERROR: key-command output contains a control character")
-            return None
-        return key
+        return _key_from_output(stdout, "key-command")
     if not uses_default_base_url(base_url):
         return None
     env = (os.environ.get("MINIMAX_API_KEY") or "").strip()
@@ -174,7 +190,12 @@ def get_api_key(key_command, base_url=DEFAULT_BASE_URL):
         except OSError as exc:
             log("ERROR: could not start macOS Keychain lookup: %s" % exc)
             return None
-        key = (r.stdout or "").strip()
+        except UnicodeError:
+            log("ERROR: could not read macOS Keychain output")
+            return None
+        if r.returncode != 0:
+            return None
+        key = _key_from_output(r.stdout, "macOS Keychain")
         if key:
             log("using API key from the macOS Keychain (account '%s', service '%s')"
                 % (account, DEFAULT_KEYCHAIN_SERVICE))
@@ -249,6 +270,38 @@ def restore_termination_handlers(previous):
             pass
 
 
+@contextlib.contextmanager
+def _defer_termination_signals():
+    """Let bounded cleanup finish while preserving the original interruption."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    previous = {}
+    pending = None
+
+    def remember(signum, frame):
+        nonlocal pending
+        if pending is None:
+            pending = signum, frame
+
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            handler = signal.getsignal(sig)
+            if callable(handler):
+                signal.signal(sig, remember)
+                previous[sig] = handler
+        yield
+    finally:
+        interrupted = isinstance(sys.exc_info()[1], (KeyboardInterrupt, SystemExit))
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        if pending is not None and not interrupted:
+            sig, frame = pending
+            previous[sig](sig, frame)
+
+
+@_defer_termination_signals()
 def kill_process_group(proc, grace=5):
     """Kill one attempt's whole process group and wait for it to be gone.
 
@@ -288,11 +341,13 @@ def kill_process_group(proc, grace=5):
     log("process group still not gone after SIGKILL; continuing anyway")
 
 
-# The relay uses only its three inherited descriptors. Acknowledgements count
-# bytes written to the real destination, rather than bytes queued in a pipe.
+# Only a dedicated pipe carries acknowledgements for bytes written to the
+# destination. The relay's own diagnostics never enter that protocol.
 _OUTPUT_RELAY = """
 import os
 import select
+import sys
+ack_fd = int(sys.argv[1])
 try:
     while data := os.read(0, 4096):
         while data:
@@ -303,7 +358,7 @@ try:
                 # The supervisor still owns the deadline and can kill this relay.
                 select.select([], [1], [])
                 continue
-            os.write(2, written.to_bytes(4, "little"))
+            os.write(ack_fd, written.to_bytes(4, "little"))
             data = data[written:]
 except OSError:
     raise SystemExit(1)
@@ -321,29 +376,43 @@ class _OutputChannel:
         self.last_progress = None
         self.closed_at = None
         self.worker = None
+        self.ack_reader = None
         if _stream_fd(stream) is not None:
             # The relay can be killed while its destination is blocked. Only
             # its private input is nonblocking, never the caller's descriptor.
-            self.worker = subprocess.Popen(
-                [sys.executable, "-I", "-S", "-c", _OUTPUT_RELAY],
-                stdin=subprocess.PIPE, stdout=stream, stderr=subprocess.PIPE,
-                bufsize=0, env={},
-            )
-            self.writer = self.worker.stdin
-            os.set_blocking(self.worker.stderr.fileno(), False)
+            read_fd, write_fd = os.pipe()
+            self.ack_reader = read_fd
+            try:
+                os.set_blocking(read_fd, False)
+                self.worker = subprocess.Popen(
+                    [sys.executable, "-I", "-S", "-c", _OUTPUT_RELAY, str(write_fd)],
+                    stdin=subprocess.PIPE, stdout=stream, stderr=subprocess.DEVNULL,
+                    bufsize=0, env={}, pass_fds=(write_fd,),
+                )
+                self.writer = self.worker.stdin
+                os.set_blocking(self.writer.fileno(), False)
+            except BaseException:
+                if self.worker is None:
+                    os.close(read_fd)
+                else:
+                    self.stop()
+                raise
+            finally:
+                os.close(write_fd)
         else:
             # Keep redirected text/binary streams usable by Python callers.
             read_fd, write_fd = os.pipe()
             self.writer = os.fdopen(write_fd, "wb", buffering=0)
+            os.set_blocking(write_fd, False)
             self.feedback = queue.Queue()
             self.done = threading.Event()
             self.error = None
             threading.Thread(target=self._copy_to_stream, args=(read_fd, stream), daemon=True).start()
-        os.set_blocking(self.writer.fileno(), False)
 
     def _copy_to_stream(self, read_fd, stream):
         sink = getattr(stream, "buffer", stream)
-        decoder = codecs.getincrementaldecoder("utf-8")("replace") if sink is stream else None
+        binary = sink is not stream or isinstance(sink, (io.BufferedIOBase, io.RawIOBase))
+        decoder = None if binary else codecs.getincrementaldecoder("utf-8")("replace")
         try:
             with os.fdopen(read_fd, "rb", buffering=0) as source:
                 while chunk := source.read(OUTPUT_CHUNK):
@@ -390,14 +459,18 @@ class _OutputChannel:
         # The relay writes fixed four-byte records, atomically, on a private
         # pipe. The read size is also a multiple of that record length.
         try:
-            data = os.read(self.worker.stderr.fileno(), OUTPUT_CHUNK)
+            data = os.read(self.ack_reader, OUTPUT_CHUNK)
         except BlockingIOError:
             return 0
+        if len(data) % 4:
+            raise OSError(f"{self.name}: incomplete relay acknowledgement")
         return sum(int.from_bytes(data[offset:offset + 4], "little")
                    for offset in range(0, len(data), 4))
 
     def check(self, now):
         count = self._acknowledged_bytes()
+        if count > self.outstanding:
+            raise OSError(f"{self.name}: invalid relay acknowledgement")
         if count:
             self.outstanding -= count
             self.last_progress = now
@@ -423,12 +496,16 @@ class _OutputChannel:
             self.closed_at = time.monotonic()
 
     def stop(self):
-        self.close()
-        if self.worker is not None:
-            if self.worker.poll() is None:
-                self.worker.kill()
-            self.worker.wait()
-            self.worker.stderr.close()
+        try:
+            self.close()
+        finally:
+            if self.worker is not None:
+                try:
+                    if self.worker.poll() is None:
+                        self.worker.kill()
+                    self.worker.wait()
+                finally:
+                    os.close(self.ack_reader)
 
 
 def _drain_ready(selector, seen, wait):
@@ -456,8 +533,7 @@ def _normalise_returncode(rc):
 
 def _one_attempt(cmd, env, timeout):
     """Return (exit code, produced output) with bounded downstream forwarding."""
-    proc = subprocess.Popen(cmd, env=env, start_new_session=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = None
     channels = []
     group_cleaned = False
     rc = None
@@ -466,11 +542,15 @@ def _one_attempt(cmd, env, timeout):
     failure = None
     seen = {"at": time.monotonic(), "any": False}
     try:
+        with _defer_termination_signals():
+            proc = subprocess.Popen(cmd, env=env, start_new_session=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         with selectors.DefaultSelector() as selector:
             for pipe, stream, name in ((proc.stdout, sys.stdout, "stdout"),
                                        (proc.stderr, sys.stderr, "stderr")):
-                channel = _OutputChannel(stream, name)
-                channels.append(channel)
+                with _defer_termination_signals():
+                    channel = _OutputChannel(stream, name)
+                    channels.append(channel)
                 selector.register(pipe, selectors.EVENT_READ, channel)
             while True:
                 was_backpressured = any(channel.paused_pipe is not None for channel in channels)
@@ -530,14 +610,18 @@ def _one_attempt(cmd, env, timeout):
                 break
             time.sleep(0.02)
     except OSError as exc:
+        if proc is None:
+            raise
         failure = exc
     finally:
-        if not group_cleaned:
-            kill_process_group(proc)
-        for channel in channels:
-            channel.stop()
-        proc.stdout.close()
-        proc.stderr.close()
+        if proc is not None:
+            with _defer_termination_signals(), contextlib.ExitStack() as cleanup:
+                cleanup.callback(proc.stdout.close)
+                cleanup.callback(proc.stderr.close)
+                for channel in channels:
+                    cleanup.callback(channel.stop)
+                if not group_cleaned:
+                    kill_process_group(proc)
 
     if failure is not None:
         message = f"ERROR: could not forward process output: {failure} (exit {OUTPUT_ERROR})"
@@ -563,18 +647,19 @@ def run_with_timeout(cmd, env, timeout, retries):
     still has its own session for reliable cleanup, so commands must remain non-interactive
     and must not open /dev/tty."""
     if not timeout or timeout <= 0:
+        proc = None
         try:
-            proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+            with _defer_termination_signals():
+                proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+            return _normalise_returncode(proc.wait())
         except OSError as exc:
+            if proc is not None:
+                raise
             log("ERROR: could not start %s: %s" % (cmd[0], exc))
             return 2
-        try:
-            rc = _normalise_returncode(proc.wait())
-            kill_process_group(proc)
-            return rc
-        except BaseException:
-            kill_process_group(proc)
-            raise
+        finally:
+            if proc is not None:
+                kill_process_group(proc)
     attempts = retries + 1
     for i in range(1, attempts + 1):
         try:
@@ -609,11 +694,6 @@ def run(task, work_dir, key, *, model, base_url, context, max_output,
     #     isolated XDG_CONFIG_HOME bypasses the global config completely.
     #  3) Clean system prompt: inject a short task-focused prompt instead of whatever global
     #     instructions your normal OpenCode setup carries.
-    home = tempfile.mkdtemp(prefix="opencode-minimax-")
-    # The credential stays above the writable runtime tree. A sandboxed agent may alter its
-    # XDG state and scratch files, but cannot chmod, replace or retain config.json.
-    runtime = os.path.join(home, "runtime")
-    os.makedirs(os.path.join(runtime, "config"), exist_ok=True)  # empty -> global config off
     instructions = [system_prompt] if system_prompt else []
     cfg = {
         "$schema": "https://opencode.ai/config.json",
@@ -634,9 +714,16 @@ def run(task, work_dir, key, *, model, base_url, context, max_output,
             "models": {model: {"limit": {"context": context, "output": max_output}}},
         }},
     }
-    # mkdtemp creates the private home with mode 0700; config.json below holds the key.
-    cfg_path = os.path.join(home, "config.json")
+    home = None
     try:
+        with _defer_termination_signals():
+            home = tempfile.mkdtemp(prefix="opencode-minimax-")
+        # The credential stays above the writable runtime tree. A sandboxed agent may alter its
+        # XDG state and scratch files, but cannot chmod, replace or retain config.json.
+        runtime = os.path.join(home, "runtime")
+        os.makedirs(os.path.join(runtime, "config"), exist_ok=True)  # empty -> global config off
+        # mkdtemp creates the private home with mode 0700; config.json below holds the key.
+        cfg_path = os.path.join(home, "config.json")
         with open(cfg_path, "w") as fh:
             json.dump(cfg, fh)
         os.chmod(cfg_path, 0o600)
@@ -685,47 +772,64 @@ def run(task, work_dir, key, *, model, base_url, context, max_output,
             % (model, work_dir, " [sandboxed]" if sandbox else ""))
         result = run_with_timeout(cmd, env, timeout, retries)
     finally:
-        cleanup_ok = remove_temp_home(home)
+        with _defer_termination_signals():
+            cleanup_ok = home is None or remove_temp_home(home)
     if not cleanup_ok:
         return 2
     return result
 
 
-def remove_temp_home(home):
-    """Remove one run home even if an unsandboxed child changed its permissions."""
-    def restore_access(_function, path, _exc_info):
-        if os.path.islink(path):
+@contextlib.contextmanager
+def _writable_directory(name, parent_fd):
+    """Sicher an einem Verzeichnis arbeiten, auch wenn ihm Leserechte fehlen."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except PermissionError:
+        if sys.platform == "linux":
+            # O_PATH öffnet auch Modus 000. Nur der Kernel-Verweis auf diesen
+            # gehaltenen Deskriptor wird verfolgt, kein Pfad aus dem Laufbaum.
+            # Das funktioniert auch ohne fchmodat2 auf älteren Linux-Systemen.
+            pinned = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
             try:
-                os.unlink(path)
-            except OSError:
-                pass
-            return
-        try:
-            os.chmod(path, 0o700)
-        except OSError:
-            return
-        try:
-            if os.path.isdir(path):
-                shutil.rmtree(path, onerror=restore_access)
-            else:
-                os.unlink(path)
-        except OSError:
-            pass
+                os.chmod(f"/proc/self/fd/{pinned}", 0o700)
+                fd = os.open(".", flags, dir_fd=pinned)
+            finally:
+                os.close(pinned)
+        else:
+            os.chmod(name, 0o700, dir_fd=parent_fd, follow_symlinks=False)
+            fd = os.open(name, flags, dir_fd=parent_fd)
+    try:
+        os.fchmod(fd, 0o700)
+        yield fd
+    finally:
+        os.close(fd)
 
+
+def remove_temp_home(home):
+    """Remove the credential first, then make private runtime directories removable."""
     if os.path.islink(home):
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(home)
-        except OSError:
-            pass
     else:
-        try:
-            os.chmod(home, 0o700)
-        except OSError:
-            pass
-        try:
-            shutil.rmtree(home, onerror=restore_access)
-        except OSError:
-            pass
+        parent, name = os.path.split(os.path.abspath(home))
+        with contextlib.suppress(OSError, RecursionError):
+            parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with _writable_directory(name, parent_fd) as root_fd:
+                    # A later permission or I/O error in the runtime must not
+                    # leave the original credential behind.
+                    with contextlib.suppress(OSError):
+                        os.unlink("config.json", dir_fd=root_fd)
+                    for _path, dirs, _files, directory_fd in os.fwalk(".", dir_fd=root_fd):
+                        for child in dirs:
+                            # O_NOFOLLOW rejects symlinks before any mode change.
+                            with contextlib.suppress(OSError), _writable_directory(child, directory_fd):
+                                pass
+            finally:
+                os.close(parent_fd)
+        with contextlib.suppress(OSError, RecursionError):
+            shutil.rmtree(home)
     if os.path.lexists(home):
         log("ERROR: could not remove temporary credential directory: %s" % home)
         return False

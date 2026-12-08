@@ -26,14 +26,15 @@ if [ -n "$(git -C "$repo" status --porcelain)" ]; then
   exit 2
 fi
 scratch="$(mktemp -d)"
+# Git reports the physical worktree path (e.g. /private/var on macOS).
+scratch="$(cd "$scratch" && pwd -P)"
 wt="$scratch/wt"
-work="$wt"
 registered=0
 cleanup_worktree() {
   local status=$?
   trap - EXIT
   if [ "$registered" -eq 1 ] || [ -e "$wt/.git" ] ||
-     git -C "$repo" worktree list --porcelain | grep -Fxq "worktree $wt"; then
+     git -C "$repo" worktree list --porcelain | grep -Fx "worktree $wt" >/dev/null; then
     if ! git -C "$repo" worktree remove --force "$wt"; then
       printf 'ERROR: could not remove review worktree: %s\n' "$wt" >&2
       if [ "$status" -eq 0 ]; then status=1; fi
@@ -50,9 +51,6 @@ cleanup_worktree() {
 trap cleanup_worktree EXIT
 git -C "$repo" worktree add -f "$wt" HEAD >/dev/null
 registered=1
-trusted_git_dir="$(git -C "$repo" rev-parse --absolute-git-dir)"
-base_commit="$(git -C "$repo" rev-parse HEAD)"
-
 # codereview-ok: The shared Git directory remains read-only intentionally; this task only
 # reads files and reports findings, while the worktree is discarded afterward (2026-08-20).
 run_agent_supervised --dir "$wt" "$task"

@@ -51,10 +51,10 @@ def main():
         return 2
 
     status = subprocess.Popen(
-        common + ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        common + ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=traditional"],
         env=env, stdout=subprocess.PIPE,
     )
-    print("\n== complete machine-readable status (JSON; includes untracked files) ==")
+    print("\n== complete machine-readable status (JSON; includes untracked and ignored paths) ==")
     print("[")
     first = True
     pending = b""

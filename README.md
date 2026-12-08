@@ -181,8 +181,8 @@ this for you:
   other programs stay off limits.
 - **Always read the complete change before you keep or execute it.** The fix and demo scripts
   compare every tracked file with the base captured before the run, disable external diffs and
-  text conversion, ignore the worktree's writable `.git` file, and list untracked files in a
-  machine-readable status block. Treat the assistant as a fast, capable helper whose work you
+  text conversion, ignore the worktree's writable `.git` file, and list untracked and ignored
+  paths in a machine-readable status block. Treat the assistant as a fast, capable helper whose work you
   check — not an oracle.
 - Never point `--dir` at your home folder or a broad path.
 - `--sandbox` confines **writes**, not reads, network access, or secrets. OpenCode inherits the

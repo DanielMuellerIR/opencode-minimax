@@ -7,7 +7,8 @@ run_agent_supervised() {
   _forward_agent_signal() {
     _signal="$1"
     _status="$2"
-    trap - INT TERM HUP
+    # Complete the child's bounded cleanup before running our EXIT trap.
+    trap '' INT TERM HUP
     if [ -n "$_agent_pid" ]; then
       kill -s "$_signal" "$_agent_pid" 2>/dev/null || true
       wait "$_agent_pid" 2>/dev/null || true
@@ -15,7 +16,8 @@ run_agent_supervised() {
     exit "$_status"
   }
 
-  trap '_forward_agent_signal INT 130' INT
+  # Non-interactive Bash background jobs inherit SIGINT ignored.
+  trap '_forward_agent_signal TERM 130' INT
   trap '_forward_agent_signal TERM 143' TERM
   trap '_forward_agent_signal HUP 129' HUP
   "$here/_run-agent.sh" "$@" &
@@ -31,5 +33,5 @@ run_agent_supervised() {
 
 show_worktree_changes() {
   python3 "$here/_show-worktree-changes.py" \
-    --git-dir "$trusted_git_dir" --work-tree "$work" --base "$base_commit"
+    --git-dir "$1" --work-tree "$2" --base "$3"
 }
