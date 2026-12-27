@@ -2,54 +2,13 @@
 
 # opencode-minimax
 
-MiniMax als **agentischen Coding-Assistenten** über [OpenCode](https://opencode.ai) nutzen —
-alltägliche Coding-Aufgaben an ein starkes, günstiges Modell delegieren und das teure
-Frontier-Abo für die Arbeit aufheben, die es wirklich braucht.
-
-Du zeigst es auf einen Ordner und beschreibst eine Aufgabe in normaler Sprache („fixe den
-fehlschlagenden Test", „lagere das in eine eigene Datei aus"). Das Modell liest deine
-Dateien, macht die Änderung und prüft sein eigenes Ergebnis. Du siehst dir das Resultat an
-und behältst es oder verwirfst es.
-
-## TL;DR
-
-1. [OpenCode](https://opencode.ai) installieren und einen MiniMax-API-Key holen — ein
-   **M-Plan**-Abo (früher Token Plan). Aktuelle Stufen und Grenzen stehen in der
-   [MiniMax-Dokumentation](https://platform.minimax.io/docs/m-plan/intro).
-2. **Key einmal ablegen** im macOS-Schlüsselbund (verschlüsselte dauerhafte Ablage; Hinweis
-   zur temporären Laufzeitdatei weiter unten):
-   ```bash
-   security add-generic-password -a "$USER" -s minimax-api-key -U -w   # Key einfügen; Eingabe bleibt verborgen
-   ```
-3. Dieses Repo klonen und zusehen, wie es einen Bug für dich fixt:
-   ```bash
-   examples/run-demo.sh
-   ```
-4. Auf deinen eigenen Code loslassen — es editiert eine Wegwerf-Kopie, die du vor dem Behalten prüfst:
-   ```bash
-   examples/fix-in-sandbox.sh /pfad/zu/deinem/repo "Fixe den Absturz bei leerer Eingabe."
-   ```
-
-Alles Weitere erklärt nur diese Schritte, sichereren Gebrauch und wie du es freihändig aus
-deinem KI-Assistenten steuerst. Nicht auf macOS? Der [Einrichten](#einrichten)-Abschnitt
-beschreibt den Weg über die Umgebungsvariable.
+opencode-minimax führt Programmieraufgaben mit MiniMax über [OpenCode](https://opencode.ai) aus. Gib dem Skript einen Ordner und eine Aufgabe und prüfe danach die Änderungen. Das Standardmodell ist `MiniMax-M3`.
 
 ## Einrichten
 
-Du brauchst drei Dinge:
-
-1. **OpenCode** — von [opencode.ai](https://opencode.ai) installieren und prüfen, dass es
-   läuft:
-   ```bash
-   opencode --version
-   ```
-2. **Python 3.8+** (nur Standardbibliothek — nichts zu installieren).
-3. **Einen MiniMax-API-Key für den gewählten Zugang.** Das Abo heißt inzwischen
-   **M Plan** (früher Token Plan), mit den Stufen Go, Explore und Build.
-   Verbrauch und Grenzen hängen unter anderem von Modell, Kontextlänge und Aufgabe ab.
-   Prüfe vor der Einrichtung die [aktuellen Pläne und unterstützten Modelle](https://platform.minimax.io/docs/m-plan/intro).
-   Diese Anleitung beschreibt die vorhandene Integration; sie belegt keine Kompatibilität
-   mit später eingeführten Modellen.
+1. **OpenCode** im Suchpfad. Installiere es von [opencode.ai](https://opencode.ai) und prüfe es mit `opencode --version`.
+2. **Python ab 3.8.** Der Wrapper verwendet die Standardbibliothek. Die Beispiele benötigen außerdem Bash und Git.
+3. **Einen MiniMax-API-Schlüssel.** Aktuelle Tarife und den Modellzugang beschreibt die [MiniMax-Dokumentation zum M Plan](https://platform.minimax.io/docs/m-plan/intro).
 
    **Sicher ablegen (empfohlen, macOS).** Die dauerhafte Kopie im Schlüsselbund halten —
    dort bleibt sie verschlüsselt und aus deiner Shell-History heraus:
@@ -57,7 +16,7 @@ Du brauchst drei Dinge:
    # Fragt nach dem Key; einfügen — die Eingabe bleibt verborgen; -U aktualisiert auch einen alten Eintrag.
    security add-generic-password -a "$USER" -s minimax-api-key -U -w
    ```
-   Das war's — das Tool und die Beispielskripte lesen den Key automatisch aus dem Schlüsselbund.
+   Wrapper und Beispielskripte lesen diesen Eintrag automatisch.
 
    **Exposition während des Laufs:** OpenCode benötigt das Credential in seiner erzeugten
    Konfiguration. Der Wrapper schreibt es deshalb für jeden Lauf im Klartext in eine
@@ -68,11 +27,7 @@ Du brauchst drei Dinge:
    nach einem solchen Abbruch das System-Temp-Verzeichnis prüfen und verwaiste
    `opencode-minimax-*`-Verzeichnisse entfernen.
 
-   **Oder schnell:** stattdessen eine Umgebungsvariable für das aktuelle Terminal setzen:
-   ```bash
-   # Temporär — nur für dieses Terminal-Fenster. Für dauerhaft in ~/.zshrc eintragen (Klartext-Datei).
-   export MINIMAX_API_KEY=dein-key-hier
-   ```
+   Du kannst auch `MINIMAX_API_KEY` in der Prozessumgebung bereitstellen oder mit `--key-command` einen Schlüsselhelfer verwenden.
 
 Dann dieses Repository holen:
 
@@ -81,10 +36,9 @@ git clone https://github.com/DanielMuellerIR/opencode-minimax.git
 cd opencode-minimax
 ```
 
-## Ausprobieren (etwa eine Minute)
+## Demo ausprobieren
 
-Eine fertige Demo fixt für dich eine absichtlich kaputte Funktion — in einer Wegwerf-Kopie,
-deine eigenen Dateien werden nie angefasst:
+Die Demo kopiert ein kleines Projekt in einen temporären Worktree, lässt OpenCode eine absichtlich fehlerhafte Funktion ändern und zeigt den Diff.
 
 ```bash
 examples/run-demo.sh
@@ -116,27 +70,21 @@ Nach der Prüfung den Test jetzt ausführen? [y/N] y
 OK
 ```
 
-Roter Test → Aufgabe in Worten → vollständige Prüfung mit gesperrter Git-Konfiguration →
-erst danach den erzeugten Code ausführen. Das äußere Demo-Skript importiert agentengeschriebenes
-Python erst, wenn du bestätigst, dass du die angezeigte Änderung geprüft hast.
+Das äußere Demo-Skript führt den entstandenen Python-Test erst nach deiner Bestätigung aus. Für den Test leert es die geerbte Umgebung und setzt `PATH`, `HOME` und `TMPDIR`. Der Test läuft mit den Dateizugriffsrechten deines Kontos.
 
 ## Am eigenen Code nutzen
 
-Zwei sichere Muster, beide lauffähig in [`examples/`](examples):
+Die [Beispielskripte](examples) arbeiten mit einem Git-Worktree aus dem letzten Commit `HEAD`.
 
 ```bash
-# 1) Um ein Review bitten, OHNE etwas zu ändern (läuft gegen eine Wegwerf-Kopie):
+# Den Worktree prüfen lassen
 examples/review-repo.sh /pfad/zu/deinem/repo
 
-# 2) Um einen Fix bitten, eingesperrt in eine Wegwerf-Kopie, die du vor dem Übernehmen prüfst:
+# Eine Korrektur anfordern und danach den Worktree prüfen
 examples/fix-in-sandbox.sh /pfad/zu/deinem/repo "Fixe den Absturz bei leerer Eingabeliste."
 ```
 
-Beide Beispielskripte wählen die passende Einsperrung für dein System: auf macOS ergänzen sie
-`--sandbox`, sonst läuft dieselbe Aufgabe ohne (siehe [Gut zu wissen](#gut-zu-wissen)).
-Sie kopieren den committeten Stand `HEAD`, keine uncommitteten Änderungen, und brechen bei
-einem schmutzigen Quell-Repo mit einer klaren Meldung ab. Committe vorher genau den Stand, den
-du prüfen oder ändern lassen willst.
+Unter macOS ergänzen beide Skripte `--sandbox`. Unter Linux arbeiten sie im Worktree ohne Betriebssystemgrenze. Review- und Korrekturskript stoppen, wenn die ursprüngliche Arbeitskopie uncommittete Änderungen enthält.
 
 Oder das Tool direkt aufrufen:
 
@@ -145,59 +93,23 @@ Oder das Tool direkt aufrufen:
 python3 ./minimax_agent.py --dir ./mein-projekt --sandbox "Füge cli.py eine --verbose-Option hinzu."
 ```
 
-Das Wichtigste für gute Delegation ist eine **klare Aufgabenbeschreibung** — Ziel, wo zu
-suchen ist, woran man „fertig" erkennt und was nicht angefasst werden darf. Die fertigen
-[Aufgaben-Vorlagen](examples/briefs) zeigen die Form eines guten Auftrags. Eine davon kann man
-hineinpipen:
+Beschreibe Ziel, betroffene Dateien und wie das Ergebnis geprüft werden kann. Die [Aufgabenvorlagen](examples/briefs) kannst du auch über die Standardeingabe übergeben.
 
 ```bash
 python3 ./minimax_agent.py --dir ./mein-projekt --sandbox < examples/briefs/fix-failing-test.md
 ```
 
-## Der bequeme Weg: aus deinem KI-Assistenten heraus
+## Aus einem anderen Assistenten aufrufen
 
-Am angenehmsten nutzt man das, indem man den Befehl gar nicht selbst tippt, sondern den
-eigenen KI-Coding-Assistenten machen lässt. Kann dein Assistent Shell-Befehle ausführen —
-Claude Code, Claude Desktop mit Dateizugriff, Cursor, Codex und Ähnliches — dann übernimmt dein
-starkes Planungsmodell das Denken und die Orchestrierung und reicht die Routine-Implementierung
-über dieses Tool an MiniMax weiter. Du beschreibst nur in normaler Sprache, was du willst:
+Die [Assistentenanweisungen](examples/assistant-instructions.md) enthalten eine Vorlage für Assistenten, die Shell-Befehle ausführen. Passe den Pfad zur Arbeitskopie an und prüfe die Änderungen vor der Übernahme.
 
-> „Implementiere den CSV-Export in `exporter.py`. Delegier die Implementierung an MiniMax und
-> zeig mir dann den Diff."
+## Zugriff und Daten
 
-Die kanonische, fertig einfügbare Anweisung liegt in
-[`examples/assistant-instructions.md`](examples/assistant-instructions.md). Füge diesen Text in
-`CLAUDE.md`, `AGENTS.md`, einen System-Prompt oder ein Custom-Instructions-Feld deines
-Assistenten ein und passe den Pfad an. Eine kanonische Kopie verhindert, dass drei Varianten
-auseinanderlaufen. Danach genügt „mach X und delegier die Implementierung an MiniMax" — dein
-Assistent ruft das Tool auf, prüft den Diff und meldet zurück.
-
-## Sicher bleiben
-
-Der Assistent editiert selbstständig Dateien, also sperr ihn ein — die Beispiele oben tun das
-bereits für dich:
-
-- **Reviews** laufen gegen eine **Wegwerf-Kopie** deines Repos, dein Arbeitsstand ist also
-  aus dem Weg. Auf macOS läuft das Review zusätzlich in der Sandbox — erst die verhindert
-  wirklich einen Schreibzugriff auf den Original-Checkout, mit dem sich der Wegwerf-Worktree
-  sein Git-Verzeichnis teilt. Dieses gemeinsame Git-Verzeichnis bleibt in der Sandbox
-  schreibgeschützt; `git add` und `git commit` scheitern dort absichtlich. Der mitgelieferte
-  Review-Auftrag liest und berichtet nur.
-- **Fixes** laufen mit `--sandbox` (macOS): das hindert den Assistenten daran, außerhalb des
-  Zielordners zu schreiben — auch versehentlich nicht. Beschreibbar ist sonst nur das eigene
-  Temp-Verzeichnis des Laufs, das am Ende gelöscht wird; die Temp- und Cache-Dateien deiner
-  anderen Programme bleiben tabu.
-- **Prüfe die vollständige Änderung, bevor du sie behältst oder ausführst.** Fix- und
-  Demo-Skript vergleichen alle getrackten Dateien mit dem vor dem Lauf erfassten Basisstand,
-  deaktivieren externe Diffs und Textkonvertierung, ignorieren die beschreibbare `.git`-Datei
-  des Worktrees und listen ungetrackte und ignorierte Pfade in einem maschinenlesbaren Statusblock.
-  Behandle den Assistenten als schnellen, fähigen Helfer, dessen Arbeit du prüfst — nicht als
-  Orakel.
-- `--dir` niemals auf dein Home-Verzeichnis oder einen breiten Pfad zeigen lassen.
-- `--sandbox` begrenzt **Schreibzugriffe**, nicht Lesezugriffe, Netzverbindungen oder Secrets.
-  OpenCode erbt die Umgebung des Aufrufers, damit delegierte Builds ihre Toolchains, Proxys und
-  Credentials finden. Starte den Wrapper nur mit Umgebungsvariablen, die der delegierte Auftrag
-  lesen darf; das Modell kann außerdem alle für das aktuelle Konto lesbaren Dateien lesen.
+- Die Review-Beispiele geben OpenCode einen Leseauftrag in einem temporären Git-Worktree. Unter macOS setzt die Sandbox das gemeinsame Git-Verzeichnis schreibgeschützt. Git-Befehle, die dort schreiben, schlagen fehl.
+- Unter macOS erlaubt `--sandbox` Dateischreibzugriffe im gewählten Ordner und im temporären Laufzeitordner. Die temporäre Anmeldedatei liegt außerhalb dieser beschreibbaren Ordner. OpenCode kann auch außerhalb des Worktrees alle für dein Konto lesbaren Dateien lesen. Netzwerkzugriffe bleiben möglich.
+- Prüfe den gesamten Diff und neue Dateien, bevor du Änderungen übernimmst oder Code ausführst. Fix- und Demo-Skript vergleichen die versionierten Dateien mit dem vorher erfassten Commit, schalten externe Diff-Werkzeuge und Textkonvertierung ab und listen unversionierte und ignorierte Pfade auf.
+- Wähle mit `--dir` nur den Projektordner. Verwende weder deinen Home-Ordner noch einen übergeordneten Ordner mit weiteren Projekten oder privaten Dateien.
+- OpenCode übernimmt die Prozessumgebung. Starte den Wrapper mit den für die Aufgabe benötigten Variablen. OpenCode sendet die Aufgabe und in Anfragen einbezogenen Code oder weitere Inhalte an den eingestellten Modellanbieter.
 
 <details>
 <summary><b>Unter der Haube — die vier Einrichtungs-Fallen, die das löst</b> (optional; zum
@@ -243,8 +155,6 @@ begrenztem Puffer weitergereicht. Erzwingt ein voller Puffer eine Lesepause,
 beginnt die Stillefrist mit dem Weiterlesen neu. Bei einem defekten Empfänger
 oder zwei Sekunden ohne Weitergabe endet der Lauf mit Status 74 ohne Neustart.
 Kann stderr die Diagnose nicht annehmen, versucht der Wrapper stdout. Bei `--timeout 0` gehen die Streams direkt an OpenCode.
-
-Das Ganze ist eine Python-Datei, die man in einem Rutsch liest.
 
 Die seltener benötigten Einstellungen haben eigene CLI-Schalter:
 

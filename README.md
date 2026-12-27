@@ -2,50 +2,13 @@
 
 # opencode-minimax
 
-Use MiniMax as an **agentic coding assistant** through [OpenCode](https://opencode.ai) —
-delegate everyday coding tasks to a strong, inexpensive model and keep your pricey
-frontier subscription for the work that really needs it.
-
-You point it at a folder and describe a task in plain language ("fix the failing test",
-"extract this into its own file"). The model reads your files, makes the change, and checks
-its own work. You review the result and keep it or throw it away.
-
-## TL;DR
-
-1. Install [OpenCode](https://opencode.ai) and get a MiniMax API key — a **M Plan**
-   subscription (formerly Token Plan). Check the [current tiers and limits](https://platform.minimax.io/docs/m-plan/intro).
-2. **Store the key once** in your macOS Keychain (encrypted persistent storage; see the
-   temporary runtime-file note below):
-   ```bash
-   security add-generic-password -a "$USER" -s minimax-api-key -U -w   # paste the key; input stays hidden
-   ```
-3. Clone this repo and watch it fix a bug for you:
-   ```bash
-   examples/run-demo.sh
-   ```
-4. Point it at your own code — it edits a throwaway copy you review before keeping:
-   ```bash
-   examples/fix-in-sandbox.sh /path/to/your/repo "Fix the crash on empty input."
-   ```
-
-Everything below just explains these steps, safer use, and how to drive it hands-free from your
-AI assistant. Not on macOS? The [Setup](#setup) section covers the environment-variable route.
+opencode-minimax runs a coding task with MiniMax through [OpenCode](https://opencode.ai). Give it a folder and a task, then review what changed. The default model is `MiniMax-M3`.
 
 ## Setup
 
-You need three things:
-
-1. **OpenCode** — install it from [opencode.ai](https://opencode.ai) and check it works:
-   ```bash
-   opencode --version
-   ```
-2. **Python 3.8+** (standard library only — nothing to install).
-3. **A MiniMax API key for your chosen access method.** The subscription is now
-   called **M Plan** (formerly Token Plan), with Go, Explore and Build tiers.
-   Usage and limits depend on the model, context length and task, among other factors.
-   Check the [current plans and supported models](https://platform.minimax.io/docs/m-plan/intro)
-   before setup. This guide describes the existing integration; it does not establish
-   compatibility with models introduced later.
+1. **OpenCode** on your PATH. Install it from [opencode.ai](https://opencode.ai) and check it with `opencode --version`.
+2. **Python 3.8 or later.** The wrapper uses the standard library. The examples also need Bash and Git.
+3. **A MiniMax API key.** Check [MiniMax M Plan documentation](https://platform.minimax.io/docs/m-plan/intro) for current plans and model access.
 
    **Store it securely (recommended, macOS).** Keep the persistent copy in your Keychain —
    it stays encrypted at rest and out of your shell history:
@@ -53,7 +16,7 @@ You need three things:
    # Prompts for the key; paste it in — the input stays hidden; -U also updates an old entry.
    security add-generic-password -a "$USER" -s minimax-api-key -U -w
    ```
-   That's all — the tool and the example scripts read the key from the Keychain automatically.
+   The wrapper and the examples read this entry automatically.
 
    **Runtime exposure:** OpenCode needs the credential in its generated configuration. During
    each run, this wrapper therefore writes it in clear text to a mode-`0600` `config.json`
@@ -63,11 +26,7 @@ You need three things:
    system temp directory and remove stale `opencode-minimax-*` directories if a run was
    terminated that way.
 
-   **Or, the quick way:** set an environment variable for the current terminal instead:
-   ```bash
-   # Temporary — only for this terminal window. Add it to ~/.zshrc to persist (a plain-text file).
-   export MINIMAX_API_KEY=your-key-here
-   ```
+   You can also supply `MINIMAX_API_KEY` in the process environment or use `--key-command` with a credential helper.
 
 Then get this repository:
 
@@ -76,10 +35,9 @@ git clone https://github.com/DanielMuellerIR/opencode-minimax.git
 cd opencode-minimax
 ```
 
-## Try it (about a minute)
+## Try the demo
 
-A ready-made demo fixes a deliberately broken function for you, in a throwaway copy — your
-own files are never touched:
+The demo copies a small project to a temporary worktree, asks OpenCode to fix a deliberately broken function and shows the diff.
 
 ```bash
 examples/run-demo.sh
@@ -111,26 +69,21 @@ After reviewing the diff, run its test now? [y/N] y
 OK
 ```
 
-Broken test → task in plain words → a complete, configuration-safe review → only then run
-the generated code. That's the whole idea. The outer demo never imports agent-written Python
-before you confirm that you inspected the shown change.
+The outer demo runs the resulting Python test only after you confirm. It clears inherited environment variables for that test, then provides `PATH`, `HOME` and `TMPDIR`. The test still executes with your account’s filesystem access.
 
 ## Use it on your own code
 
-Two safe patterns, both ready to run in [`examples/`](examples):
+The [example scripts](examples) work on a Git worktree created from committed `HEAD`.
 
 ```bash
-# 1) Ask for a review WITHOUT changing anything (runs against a throwaway copy):
+# Ask for a review of the worktree
 examples/review-repo.sh /path/to/your/repo
 
-# 2) Ask for a fix, confined to a throwaway copy you review before keeping it:
+# Ask for a fix and inspect the resulting worktree
 examples/fix-in-sandbox.sh /path/to/your/repo "Fix the crash when the input list is empty."
 ```
 
-Both example scripts pick the right degree of confinement for your platform: on macOS they
-add `--sandbox`, elsewhere they run the same task without it (see [Good to know](#good-to-know)).
-They copy committed `HEAD`, not uncommitted changes, and stop with a clear error when the source
-repository is dirty. Commit the exact state you want reviewed or changed before invoking them.
+On macOS both scripts add `--sandbox`. On Linux they run in the worktree without OS-level isolation. The review and fix scripts stop if the original checkout contains uncommitted changes.
 
 Or call the tool directly:
 
@@ -139,56 +92,23 @@ Or call the tool directly:
 python3 ./minimax_agent.py --dir ./my-project --sandbox "Add a --verbose flag to cli.py."
 ```
 
-The single biggest thing that makes delegation work well is **describing the task clearly**
-— goal, where to look, how to tell it's done, and what not to touch. See the ready-made
-[task templates](examples/briefs) for the shape of a good request. You can pipe one in:
+Describe the goal, files in scope and how to verify the result. The [task templates](examples/briefs) can also be passed on standard input.
 
 ```bash
 python3 ./minimax_agent.py --dir ./my-project --sandbox < examples/briefs/fix-failing-test.md
 ```
 
-## The hands-off way: drive it from your AI assistant
+## From another assistant
 
-The most comfortable way to use this is not to type the command yourself at all, but to let
-your main AI coding assistant do it. If your assistant can run shell commands — Claude Code,
-Claude Desktop with file access, Cursor, Codex, and similar — then your capable planning model
-does the thinking and orchestration and hands the routine implementation to MiniMax through
-this tool. You just describe what you want in plain language:
+The [assistant instructions](examples/assistant-instructions.md) contain a template for an assistant that runs shell commands. Configure the path to your checkout and review the resulting changes.
 
-> "Implement the CSV export in `exporter.py`. Delegate the implementation to MiniMax, then
-> show me the diff."
+## Access and data
 
-The canonical ready-to-paste instruction lives in
-[`examples/assistant-instructions.md`](examples/assistant-instructions.md). Put that text in
-your assistant's `CLAUDE.md`, `AGENTS.md`, system prompt, or custom-instructions field and
-adjust the path. Keeping one canonical copy prevents the three variants from drifting apart.
-After that, "do X and delegate the implementation to MiniMax" is enough — your assistant runs
-the tool, reviews the diff, and reports back.
-
-## Staying safe
-
-The assistant edits files on its own, so keep it boxed in — the examples above already do
-this for you:
-
-- **Reviews** run against a **throwaway copy** of your repo, so your working tree is out of
-  the way. On macOS the review is additionally sandboxed, which is what actually stops a
-  write to the original checkout — the throwaway worktree shares its Git directory with it.
-  That shared Git directory stays read-only inside the sandbox, so commands such as `git add`
-  or `git commit` fail there by design; the supplied review task only reads and reports.
-- **Fixes** run with `--sandbox` (macOS), which stops the assistant from writing anywhere
-  outside the target folder, even by mistake. The only other writable place is the run's own
-  temporary directory, which is deleted when the run ends — the temp and cache files of your
-  other programs stay off limits.
-- **Always read the complete change before you keep or execute it.** The fix and demo scripts
-  compare every tracked file with the base captured before the run, disable external diffs and
-  text conversion, ignore the worktree's writable `.git` file, and list untracked and ignored
-  paths in a machine-readable status block. Treat the assistant as a fast, capable helper whose work you
-  check — not an oracle.
-- Never point `--dir` at your home folder or a broad path.
-- `--sandbox` confines **writes**, not reads, network access, or secrets. OpenCode inherits the
-  caller's environment so delegated builds can find their toolchains, proxies, and credentials.
-  Start the wrapper from an environment that contains only credentials the delegated task may
-  access; the model can also read files that the current account can read.
+- The review example gives OpenCode a read-only task in a temporary Git worktree. On macOS, the sandbox makes the shared Git directory read-only. Git commands that write there fail.
+- On macOS, `--sandbox` confines file writes to the selected folder and the run’s temporary runtime folder. The temporary credential file is outside those writable folders. OpenCode can read every file your account can read, including files outside the worktree. Network access remains available.
+- Inspect the full diff and new files before applying a change or running generated code. The fix and demo scripts compare tracked files to the captured base commit, disable external diff and text conversion and list untracked and ignored paths.
+- Point `--dir` only at the project folder. Avoid your home directory or a parent folder that contains other projects or private files.
+- OpenCode inherits the caller’s environment. Start the wrapper with the variables needed by the task. OpenCode sends the task and code or other content it includes in requests to the configured model provider.
 
 <details>
 <summary><b>Under the hood — the four setup traps this solves</b> (optional; you don't need
@@ -231,8 +151,6 @@ starts again when reads resume. A broken destination or two seconds without
 forwarding progress ends the run with exit code 74 and no retry. If stderr
 cannot receive the diagnostic, the wrapper tries stdout.
 With `--timeout 0`, standard streams connect directly to OpenCode.
-
-The whole thing is one Python file that you can read in one sitting.
 
 The less common controls are explicit CLI flags:
 
