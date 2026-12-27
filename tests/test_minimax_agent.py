@@ -325,27 +325,31 @@ class _RunStubMixin:
 
 
 class TemporaryConfigTests(_RunStubMixin, unittest.TestCase):
-    def test_config_is_private_and_removed_after_normal_exit(self):
+    def test_config_is_passed_without_a_credential_file(self):
         with tempfile.TemporaryDirectory(prefix="opencode_minimax_test_") as td:
             def inspect_run(_cmd, env, _timeout, _retries):
-                cfg_path = Path(env["OPENCODE_CONFIG"])
-                self.assertEqual(cfg_path.parent.parent, Path(td))
-                self.assertEqual(stat.S_IMODE(cfg_path.parent.stat().st_mode), 0o700)
-                self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
-                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-                self.assertEqual(
-                    cfg["provider"]["minimax"]["options"]["apiKey"], "synthetic-key"
-                )
+                home = Path(env["XDG_CONFIG_HOME"]).parent.parent
+                self.assertEqual(home.parent, Path(td))
+                self.assertEqual(stat.S_IMODE(home.stat().st_mode), 0o700)
+                self.assertFalse(any(path.is_file() for path in home.rglob("*")))
+                self.assertNotIn("OPENCODE_CONFIG", env)
+                self.assertNotIn("MINIMAX_API_KEY", env)
+                cfg = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+                options = cfg["provider"]["minimax"]["options"]
+                self.assertEqual(options["apiKey"], key)
+                self.assertEqual(options["headers"]["Authorization"], "Bearer " + key)
+                self.assertNotIn("{file:", env["OPENCODE_CONFIG_CONTENT"])
+                self.assertNotIn("{env:", env["OPENCODE_CONFIG_CONTENT"])
                 return 0
 
-            result = self._run_with_stub(td, inspect_run)
+            key = 'fixture"\\{env:NAME}{file:fixture.txt}'
+            result = self._run_with_stub(td, inspect_run, key=key)
 
             self.assertEqual(result, 0)
 
     def test_cleanup_recovers_from_permissions_changed_by_an_unsandboxed_child(self):
         with tempfile.TemporaryDirectory(prefix="opencode_minimax_cleanup_") as td:
             def inspect_run(_cmd, env, _timeout, _retries):
-                cfg = Path(env["OPENCODE_CONFIG"])
                 runtime = Path(env["XDG_DATA_HOME"]).parent
                 (runtime / "state" / "read-only" / "child").mkdir(parents=True)
                 (runtime / "state" / "read-only" / "child" / "data").write_text("leftover")
@@ -355,7 +359,7 @@ class TemporaryConfigTests(_RunStubMixin, unittest.TestCase):
                 os.chmod(runtime / "state" / "read-only", 0o500)
                 os.chmod(runtime / "state", 0)
                 os.chmod(runtime, 0)
-                os.chmod(cfg.parent, 0)
+                os.chmod(runtime.parent, 0)
                 return 0
 
             result = self._run_with_stub(td, inspect_run)
@@ -382,17 +386,6 @@ class TemporaryConfigTests(_RunStubMixin, unittest.TestCase):
             fchmod.assert_called_once_with(91, 0o700)
             self.assertEqual(close.call_args_list, [mock.call(90), mock.call(91)])
 
-    def test_credential_is_unlinked_even_when_runtime_removal_fails(self):
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory) / "run"
-            home.mkdir()
-            (home / "config.json").write_text("synthetic-token")
-            with mock.patch.object(minimax_agent.shutil, "rmtree",
-                                   side_effect=PermissionError("runtime unavailable")):
-                self.assertFalse(minimax_agent.remove_temp_home(home))
-            self.assertFalse((home / "config.json").exists())
-            self.assertTrue(home.is_dir())
-
     def test_cleanup_failure_changes_a_successful_run_to_an_error(self):
         real_remove = minimax_agent.remove_temp_home
         with tempfile.TemporaryDirectory(prefix="opencode_minimax_cleanup_error_") as td:
@@ -414,7 +407,7 @@ class TemporaryConfigTests(_RunStubMixin, unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="opencode_minimax_custom_env_") as td:
             def inspect_run(_cmd, env, _timeout, _retries):
                 self.assertNotIn("MINIMAX_API_KEY", env)
-                cfg = json.loads(Path(env["OPENCODE_CONFIG"]).read_text(encoding="utf-8"))
+                cfg = json.loads(env["OPENCODE_CONFIG_CONTENT"])
                 self.assertEqual(
                     cfg["provider"]["minimax"]["options"]["apiKey"], "provider-key"
                 )
@@ -428,6 +421,25 @@ class TemporaryConfigTests(_RunStubMixin, unittest.TestCase):
                 )
 
             self.assertEqual(result, 0)
+
+    def test_edit_only_cannot_inherit_broader_permissions_or_unrelated_credentials(self):
+        with tempfile.TemporaryDirectory() as td:
+            def inspect_run(_cmd, env, _timeout, _retries):
+                self.assertNotIn("UNRELATED_FIXTURE", env)
+                permissions = json.loads(env["OPENCODE_PERMISSION"])
+                self.assertEqual(permissions["*"], "deny")
+                self.assertEqual(permissions["edit"], "allow")
+                self.assertEqual(permissions["external_directory"], "deny")
+                self.assertNotIn("bash", permissions)
+                self.assertEqual(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1")
+                self.assertEqual(env["OPENCODE_DISABLE_LSP"], "1")
+                self.assertEqual(Path(env["HOME"]), Path(env["XDG_DATA_HOME"]).parent)
+                return 0
+
+            with mock.patch.dict(os.environ, {
+                "UNRELATED_FIXTURE": "synthetic", "OPENCODE_PERMISSION": '{"bash":"allow"}',
+            }):
+                self.assertEqual(self._run_with_stub(td, inspect_run, edit_only=True), 0)
 
 
 class SandboxConfinementTests(_RunStubMixin, unittest.TestCase):
@@ -515,21 +527,39 @@ class SandboxConfinementTests(_RunStubMixin, unittest.TestCase):
     def test_run_passes_the_generated_profile_to_sandbox_exec(self):
         with tempfile.TemporaryDirectory(prefix="opencode_minimax_sandbox_cmd_") as td:
             def inspect_run(cmd, _env, _timeout, _retries):
-                self.assertEqual(cmd[:2], ["sandbox-exec", "-f"])
+                self.assertEqual(cmd[:2], ["/usr/bin/sandbox-exec", "-f"])
                 profile = Path(cmd[2]).read_text(encoding="utf-8")
                 self.assertIn("(deny file-write*)", profile)
                 self.assertEqual(cmd[3], "opencode")
-                cfg = Path(_env["OPENCODE_CONFIG"])
                 runtime = Path(_env["XDG_DATA_HOME"]).parent
-                self.assertNotEqual(cfg.parent, runtime)
                 self.assertIn('(subpath "%s")' % runtime.resolve(), profile)
-                self.assertNotIn('(subpath "%s")' % cfg.parent.resolve(), profile)
+                self.assertNotIn('(subpath "%s")' % runtime.parent.resolve(), profile)
+                self.assertIn("(deny file-read-data file-write*", profile)
                 return 0
 
             with mock.patch.object(minimax_agent.sys, "platform", "darwin"):
                 result = self._run_with_stub(td, inspect_run, sandbox=True)
 
         self.assertEqual(result, 0)
+
+    @unittest.skipUnless(sys.platform == "darwin", "seatbelt gibt es nur auf macOS")
+    def test_sandbox_blocks_reading_and_writing_protected_paths(self):
+        self._require_working_sandbox_exec()
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp).resolve()
+            protected = work / "synthetic-credential"
+            protected.write_text("fixture")
+            allowed = work / "project-file"
+            allowed.write_text("expected")
+            profile = minimax_agent.build_seatbelt_profile([str(work)], [str(protected)])
+            command = ["/usr/bin/sandbox-exec", "-p", profile]
+            read = subprocess.run(command + ["/bin/cat", str(allowed), str(protected)],
+                                  capture_output=True, text=True)
+            write = subprocess.run(command + ["/bin/rm", str(protected)], capture_output=True)
+
+        self.assertEqual(read.stdout, "expected")
+        self.assertEqual(read.returncode, 1)
+        self.assertNotEqual(write.returncode, 0)
 
     def test_run_points_tool_scratch_files_at_the_run_home(self):
         with tempfile.TemporaryDirectory(prefix="opencode_minimax_scratch_") as td:
@@ -968,7 +998,7 @@ class TimeoutSemanticsTests(unittest.TestCase):
 
 
 class ProcessLifecycleTests(unittest.TestCase):
-    """Abbruch per Signal: kein weiterlaufendes OpenCode, kein liegengebliebener Key.
+    """Abbruch per Signal: OpenCode stoppen und den Laufzeitordner aufräumen.
 
     Statt OpenCode steht ein winziges Skript gleichen Namens im PATH des Wrappers;
     es ahmt nur das Prozessverhalten nach (Enkelkind starten, dann warten).
@@ -1021,7 +1051,7 @@ class ProcessLifecycleTests(unittest.TestCase):
                 self.assertTrue(_wait_until(lambda: not _own_pids(marker), 20),
                                 "Prozessgruppe lief nach %s weiter" % sig)
                 self.assertEqual([p.name for p in tmp.glob("opencode-minimax-*")], [],
-                                 "Temp-Home mit dem Key blieb nach %s liegen" % sig)
+                                 "Temp-Home blieb nach %s liegen" % sig)
             finally:
                 _kill_own(marker)
                 if proc.poll() is None:
@@ -1030,17 +1060,17 @@ class ProcessLifecycleTests(unittest.TestCase):
                 for pipe in (proc.stdout, proc.stderr):
                     pipe.close()
 
-    def test_sigterm_kills_opencode_and_removes_the_key_directory(self):
+    def test_sigterm_kills_opencode_and_removes_the_runtime_directory(self):
         self._assert_clean_abort(signal.SIGTERM, 128 + int(signal.SIGTERM))
 
-    def test_sigint_kills_opencode_and_removes_the_key_directory(self):
+    def test_sigint_kills_opencode_and_removes_the_runtime_directory(self):
         self._assert_clean_abort(signal.SIGINT, 130)
 
     @unittest.skipUnless(hasattr(signal, "SIGHUP"), "SIGHUP gibt es nicht auf dieser Plattform")
-    def test_sighup_kills_opencode_and_removes_the_key_directory(self):
+    def test_sighup_kills_opencode_and_removes_the_runtime_directory(self):
         self._assert_clean_abort(signal.SIGHUP, 128 + int(signal.SIGHUP))
 
-    def test_normal_exit_removes_the_key_directory(self):
+    def test_normal_exit_removes_the_runtime_directory(self):
         with tempfile.TemporaryDirectory(prefix="opencode_minimax_normal_") as td:
             proc, tmp = self._start_wrapper(
                 td, "synthetic task", "#!/bin/sh\necho fake-opencode-done\n"
@@ -1084,6 +1114,22 @@ class CliValidationTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as raised:
                     minimax_agent.main(["--dir", path, "synthetic task"])
                 self.assertEqual(raised.exception.code, 2)
+
+    def test_alias_to_home_parent_is_rejected_before_credentials_or_stdin(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            alias = home / "alias"
+            alias.symlink_to(td, target_is_directory=True)
+            with mock.patch.dict(os.environ, {"HOME": str(home)}), \
+                    mock.patch.object(minimax_agent, "get_api_key") as credential, \
+                    mock.patch.object(minimax_agent.sys.stdin, "read") as read, \
+                    self.assertRaises(SystemExit) as raised:
+                minimax_agent.main(["--dir", str(alias)])
+
+        self.assertEqual(raised.exception.code, 2)
+        credential.assert_not_called()
+        read.assert_not_called()
 
     def test_directory_validation_happens_before_reading_stdin(self):
         missing = str(REPO / "definitely-missing-work-directory")
@@ -1408,18 +1454,13 @@ class DocumentationTests(unittest.TestCase):
         english = _squash((REPO / "README.md").read_text(encoding="utf-8"))
         german = _squash((REPO / "README.de.md").read_text(encoding="utf-8"))
 
-        # Der Key liegt waehrend des Laufs im Klartext auf der Platte: Ablageort,
-        # Rechte, Aufraeumen und die Grenze des Aufraeumens muessen dastehen.
-        for phrase in ("in clear text", "mode-`0600` `config.json`",
-                       "mode-`0700` system-temp directory named `opencode-minimax-*`",
-                       "Ctrl-C, `SIGTERM` or `SIGHUP`", "A hard crash, `SIGKILL`, or power "
-                       "loss can leave the temporary copy behind"):
+        for phrase in ("`OPENCODE_CONFIG_CONTENT` environment variable", "no credential file",
+                       "child processes through their inherited environment",
+                       "Ctrl-C, `SIGTERM` or `SIGHUP`"):
             self.assertIn(phrase, english)
-        for phrase in ("im Klartext", "`config.json` mit Modus `0600`",
-                       "Modus `0700` und Namen `opencode-minimax-*`",
-                       "Strg-C, `SIGTERM` oder `SIGHUP`",
-                       "Ein harter Abbruch, `SIGKILL` oder Stromausfall kann die temporäre "
-                       "Kopie zurücklassen"):
+        for phrase in ("Umgebungsvariable `OPENCODE_CONFIG_CONTENT`", "keine Schlüsseldatei",
+                       "über die geerbte Umgebung auch für seine Kindprozesse sichtbar",
+                       "Strg-C, `SIGTERM` oder `SIGHUP`"):
             self.assertIn(phrase, german)
 
     def test_ready_snippets_branch_between_macos_and_linux(self):

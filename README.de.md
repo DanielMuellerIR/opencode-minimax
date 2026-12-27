@@ -18,14 +18,11 @@ opencode-minimax führt Programmieraufgaben mit MiniMax über [OpenCode](https:/
    ```
    Wrapper und Beispielskripte lesen diesen Eintrag automatisch.
 
-   **Exposition während des Laufs:** OpenCode benötigt das Credential in seiner erzeugten
-   Konfiguration. Der Wrapper schreibt es deshalb für jeden Lauf im Klartext in eine
-   `config.json` mit Modus `0600`, innerhalb eines privaten System-Temp-Verzeichnisses mit
-   Modus `0700` und Namen `opencode-minimax-*`. Bei normalem Ende wird dieses Verzeichnis
-   gelöscht, ebenso bei einem Abbruch mit Strg-C, `SIGTERM` oder `SIGHUP`.
-   Ein harter Abbruch, `SIGKILL` oder Stromausfall kann die temporäre Kopie zurücklassen;
-   nach einem solchen Abbruch das System-Temp-Verzeichnis prüfen und verwaiste
-   `opencode-minimax-*`-Verzeichnisse entfernen.
+   **Schlüssel während des Laufs:** Der Wrapper übergibt die erzeugte Konfiguration in
+   OpenCodes Umgebungsvariable `OPENCODE_CONFIG_CONTENT`. Er legt keine Schlüsseldatei an.
+   Der Schlüssel steht OpenCode zur Verfügung und kann über die geerbte Umgebung auch für
+   seine Kindprozesse sichtbar sein. Der private Laufzeitordner `opencode-minimax-*` enthält
+   den OpenCode-Zustand und wird bei normalem Ende, Strg-C, `SIGTERM` oder `SIGHUP` entfernt.
 
    Du kannst auch `MINIMAX_API_KEY` in der Prozessumgebung bereitstellen oder mit `--key-command` einen Schlüsselhelfer verwenden.
 
@@ -38,26 +35,24 @@ cd opencode-minimax
 
 ## Demo ausprobieren
 
-Die Demo kopiert ein kleines Projekt in einen temporären Worktree, lässt OpenCode eine absichtlich fehlerhafte Funktion ändern und zeigt den Diff.
+Die Demo kopiert ein kleines Projekt in einen temporären Worktree, lässt OpenCode eine absichtlich fehlerhafte Funktion mit seinen Dateiwerkzeugen ändern und zeigt den Diff.
 
 ```bash
 examples/run-demo.sh
 ```
 
-Was du siehst (echte Ausgabe, leicht gekürzt):
+Ein erfolgreicher Lauf sieht etwa so aus.
 
 ```console
 $ python3 test_calc.py
 FAIL: ZeroDivisionError: division by zero
 
-$ python3 ./minimax_agent.py --dir ./demo --sandbox \
+$ python3 ./minimax_agent.py --dir ./demo --sandbox --edit-only \
     "Fix average(): return 0.0 on empty input instead of raising. Keep it minimal."
 -> MiniMax agentic: model MiniMax-M3, dir ./demo [sandboxed]
 → Read calc.py
 → Read test_calc.py
 ← Edit calc.py
-$ python3 test_calc.py         # das Modell verifiziert seinen eigenen Fix
-OK
 
 == die Änderung des Agenten ==
  def average(numbers):
@@ -66,11 +61,11 @@ OK
 +        return 0.0
      return sum(numbers) / len(numbers)
 
-Nach der Prüfung den Test jetzt ausführen? [y/N] y
+After reviewing the change above, run its test in the sandbox? [y/N] y
 OK
 ```
 
-Das äußere Demo-Skript führt den entstandenen Python-Test erst nach deiner Bestätigung aus. Für den Test leert es die geerbte Umgebung und setzt `PATH`, `HOME` und `TMPDIR`. Der Test läuft mit den Dateizugriffsrechten deines Kontos.
+Prüfe den Diff und die aufgelisteten Pfade vor der Bestätigung am Terminal. Der Test läuft mit schreibgeschütztem Worktree, privaten Temp-Ordnern, minimaler Umgebung und ohne Netzwerkzugriff. Unter macOS nutzt er Seatbelt. Unter Linux braucht er funktionierendes `bubblewrap` und `/usr/bin/python3`. Ohne Bestätigung bleibt der Worktree zur Prüfung liegen.
 
 ## Am eigenen Code nutzen
 
@@ -106,9 +101,9 @@ Die [Assistentenanweisungen](examples/assistant-instructions.md) enthalten eine 
 ## Zugriff und Daten
 
 - Die Review-Beispiele geben OpenCode einen Leseauftrag in einem temporären Git-Worktree. Unter macOS setzt die Sandbox das gemeinsame Git-Verzeichnis schreibgeschützt. Git-Befehle, die dort schreiben, schlagen fehl.
-- Unter macOS erlaubt `--sandbox` Dateischreibzugriffe im gewählten Ordner und im temporären Laufzeitordner. Die temporäre Anmeldedatei liegt außerhalb dieser beschreibbaren Ordner. OpenCode kann auch außerhalb des Worktrees alle für dein Konto lesbaren Dateien lesen. Netzwerkzugriffe bleiben möglich.
+- Unter macOS begrenzt `--sandbox` Schreibzugriffe auf den gewählten Ordner und den privaten Laufzeitordner. Seatbelt sperrt auch Lese- und Schreibzugriffe auf gängige Speicherorte für Zugangsdaten im Home-Ordner, darunter SSH-, GnuPG-, AWS- und Schlüsselbunddateien. OpenCode kann weiter auf andere Dateien außerhalb des Worktrees und auf das Netzwerk zugreifen.
 - Prüfe den gesamten Diff und neue Dateien, bevor du Änderungen übernimmst oder Code ausführst. Fix- und Demo-Skript vergleichen die versionierten Dateien mit dem vorher erfassten Commit, schalten externe Diff-Werkzeuge und Textkonvertierung ab und listen unversionierte und ignorierte Pfade auf.
-- Wähle mit `--dir` nur den Projektordner. Verwende weder deinen Home-Ordner noch einen übergeordneten Ordner mit weiteren Projekten oder privaten Dateien.
+- Wähle mit `--dir` den Projektordner. Der Wrapper löst Symlinks auf und lehnt die Dateisystemwurzel, den Home-Ordner samt seinen übergeordneten Ordnern und gängige gemeinsame Systemordner ab.
 - OpenCode übernimmt die Prozessumgebung. Starte den Wrapper mit den für die Aufgabe benötigten Variablen. OpenCode sendet die Aufgabe und in Anfragen einbezogenen Code oder weitere Inhalte an den eingestellten Modellanbieter.
 
 <details>
@@ -148,7 +143,7 @@ alle vier für dich:
    Option nur für Aufgaben, deren Start keine Nebenwirkungen haben kann. Jeder Versuch läuft
    in einer eigenen Prozessgruppe. Bei Ende oder Abbruch — Timeout, Strg-C, `SIGTERM`,
    `SIGHUP` oder ein bereits beendeter OpenCode-Elternprozess — entfernt der Wrapper übrige
-   Nachfahren, bevor er die temporäre Konfiguration löscht.
+   Nachfahren, bevor er den temporären Laufzeitordner löscht.
 
 Bei aktiver Zeitüberwachung werden stdout und stderr getrennt und mit
 begrenztem Puffer weitergereicht. Erzwingt ein voller Puffer eine Lesepause,
@@ -166,6 +161,7 @@ Die seltener benötigten Einstellungen haben eigene CLI-Schalter:
 | `--max-output` | `16384` | Gegenüber OpenCode deklariertes Ausgabe-Tokenlimit. |
 | `--system-prompt` | mitgelieferte `system-prompt.md` | In den Lauf geladene Instruktionsdatei. |
 | `--variant` | nicht gesetzt | Optionale OpenCode-Agentenvariante. |
+| `--edit-only` | aus | Erlaubt Dateiwerkzeuge im Projekt und deaktiviert Shell-Werkzeuge, Projektkonfiguration und Sprachserver. |
 
 </details>
 
@@ -229,3 +225,5 @@ und die [Anbieterdefinition des EU AI Act](https://ai-act-service-desk.ec.europa
 ## Lizenz
 
 MIT — siehe [LICENSE](LICENSE).
+
+[Änderungen](CHANGELOG.md)

@@ -27,6 +27,7 @@ import contextlib
 import io
 import json
 import os
+import pwd
 import queue
 import selectors
 import shutil
@@ -106,9 +107,8 @@ def uses_default_base_url(base_url):
 def get_keychain_account():
     """Return the effective login account used for the Keychain entry."""
     try:
-        import pwd
         return pwd.getpwuid(os.geteuid()).pw_name
-    except (ImportError, KeyError):
+    except KeyError:
         return (os.environ.get("USER") or "").strip()
 
 
@@ -210,9 +210,38 @@ def _sbpl_string(value):
     return '"%s"' % value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def build_seatbelt_profile(write_dirs):
-    """macOS seatbelt profile: allow everything EXCEPT writing; permit writes only under
-    write_dirs plus a few harmless device files.
+def account_homes():
+    homes = {os.path.expanduser("~")}
+    with contextlib.suppress(KeyError):
+        homes.add(pwd.getpwuid(os.getuid()).pw_dir)
+    return {os.path.realpath(home) for home in homes if os.path.isabs(home) and home != os.sep}
+
+
+def protected_credential_paths():
+    names = (".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker/config.json",
+             ".config/gh/hosts.yml", ".config/gcloud", ".git-credentials", ".netrc",
+             ".npmrc", ".pypirc", "Library/Keychains")
+    return sorted({os.path.realpath(os.path.join(home, name))
+                   for home in account_homes() for name in names})
+
+
+def project_directory(path):
+    if not os.path.isdir(path):
+        raise ValueError("--dir does not exist: %s" % path)
+    root = os.path.realpath(path)
+    _sbpl_string(root)
+    shared = ("/Users", "/home", "/Volumes", "/Applications", "/Library", "/System",
+              "/private", "/var", "/etc", "/tmp", "/var/tmp", "/var/folders",
+              "/usr", "/opt", "/mnt", "/media", "/dev", "/proc", "/sys")
+    if (root == os.sep or root in {os.path.realpath(name) for name in shared}
+            or any(os.path.commonpath((root, home)) == root for home in account_homes())):
+        raise ValueError("--dir must be a project folder below shared system and home directories: %s"
+                         % root)
+    return root
+
+
+def build_seatbelt_profile(write_dirs, protected_paths=()):
+    """Begrenze Schreibzugriffe und sperre bekannte Anmeldedateien zusätzlich zum Lesen.
 
     Callers pass exactly two directories: the work dir and this run's writable runtime tree
     (see run(), which also points TMPDIR/TMP/TEMP at it). The system temp dirs as a whole
@@ -227,20 +256,25 @@ def build_seatbelt_profile(write_dirs):
     ]
     allow = "\n  ".join(["(subpath %s)" % _sbpl_string(d) for d in write_dirs]
                          + system_writable)
-    return (
+    profile = (
         "(version 1)\n"
-        "(allow default)\n"        # reading, exec and network stay open so the tool can work
+        "(allow default)\n"
         "(deny file-write*)\n"     # ... but no writing/deleting
         "(allow file-write*\n  %s)\n" % allow  # ... except here
     )
+    if protected_paths:
+        paths = "\n  ".join("(subpath %s)" % _sbpl_string(path) for path in protected_paths)
+        # Die Regel gilt auch für Anmeldedateien, die im Arbeitsordner liegen.
+        profile += "(deny file-read-data file-write*\n  %s)\n" % paths
+    return profile
 
 
 def install_termination_handlers():
     """Let SIGTERM/SIGHUP unwind the program instead of ending it on the spot.
 
     Python's default action for those signals stops the process immediately: no `finally`
-    runs, so the temp home with the API key in clear text stays on disk and OpenCode keeps
-    working in the background. Raising SystemExit from the handler unwinds through the
+    runs, so temporary runtime data stays on disk and OpenCode keeps working in the
+    background. Raising SystemExit from the handler unwinds through the
     cleanup paths instead. SIGINT (Ctrl-C) already raises KeyboardInterrupt and unwinds
     the same way, so it needs no handler."""
     previous = {}
@@ -679,8 +713,13 @@ def run_with_timeout(cmd, env, timeout, retries):
 
 
 def run(task, work_dir, key, *, model, base_url, context, max_output,
-        system_prompt, timeout, retries, sandbox, variant=None):
+        system_prompt, timeout, retries, sandbox, variant=None, edit_only=False):
     """Run one agentic task and return OpenCode's exit code."""
+    try:
+        work_dir = project_directory(work_dir)
+    except ValueError as exc:
+        log("ERROR: %s" % exc)
+        return 2
     # Isolated OpenCode home (config/data/cache/state) under the system temp dir. Three
     # reasons, all hard-won:
     #  1) Sandbox compatibility: OpenCode keeps its SQLite state DB under
@@ -718,21 +757,31 @@ def run(task, work_dir, key, *, model, base_url, context, max_output,
     try:
         with _defer_termination_signals():
             home = tempfile.mkdtemp(prefix="opencode-minimax-")
-        # The credential stays above the writable runtime tree. A sandboxed agent may alter its
-        # XDG state and scratch files, but cannot chmod, replace or retain config.json.
         runtime = os.path.join(home, "runtime")
         os.makedirs(os.path.join(runtime, "config"), exist_ok=True)  # empty -> global config off
-        # mkdtemp creates the private home with mode 0700; config.json below holds the key.
-        cfg_path = os.path.join(home, "config.json")
-        with open(cfg_path, "w") as fh:
-            json.dump(cfg, fh)
-        os.chmod(cfg_path, 0o600)
         scratch = os.path.join(runtime, "tmp")
         os.makedirs(scratch, exist_ok=True)
-        # codereview-ok: Builds need the caller's toolchain/proxy environment; the documented
-        # sandbox confines writes, not reads or inherited credentials (2026-08-20).
-        env = dict(os.environ,
-                   OPENCODE_CONFIG=cfg_path,
+        # OpenCode expandiert diese Platzhalter vor dem JSON-Parsing. Die Werte
+        # stammen bereits aus dem Wrapper und sollen als Literale erhalten bleiben.
+        content = json.dumps(cfg).replace("{env:", r"\u007benv:").replace("{file:", r"\u007bfile:")
+        env = dict(os.environ)
+        if edit_only:
+            allowed = {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "SSL_CERT_FILE", "SSL_CERT_DIR"}
+            env = {name: value for name, value in env.items() if name in allowed}
+            env.update(
+                HOME=runtime,
+                OPENCODE_DISABLE_PROJECT_CONFIG="1",
+                OPENCODE_DISABLE_LSP="1",
+                OPENCODE_DISABLE_AUTOUPDATE="1",
+                OPENCODE_DISABLE_MODELS_FETCH="1",
+                OPENCODE_PERMISSION=json.dumps({
+                    "*": "deny", "read": "allow", "grep": "allow", "glob": "allow",
+                    "list": "allow", "edit": "allow", "external_directory": "deny",
+                }),
+            )
+        env.pop("OPENCODE_CONFIG", None)
+        env.pop("MINIMAX_API_KEY", None)
+        env.update(OPENCODE_CONFIG_CONTENT=content,
                    XDG_CONFIG_HOME=os.path.join(runtime, "config"),
                    XDG_DATA_HOME=os.path.join(runtime, "data"),
                    XDG_CACHE_HOME=os.path.join(runtime, "cache"),
@@ -743,10 +792,6 @@ def run(task, work_dir, key, *, model, base_url, context, max_output,
                    # codereview-ok: Keep that stricter boundary and document the limitation
                    # instead of weakening write confinement (2026-08-20).
                    TMPDIR=scratch, TMP=scratch, TEMP=scratch)
-        if not uses_default_base_url(base_url):
-            # Even when the custom provider uses its explicit key-command value,
-            # do not expose an unrelated MiniMax key to OpenCode or its tools.
-            env.pop("MINIMAX_API_KEY", None)
         cmd = ["opencode", "run", "-m", "minimax/" + model, "--dir", work_dir]
         if variant:
             cmd += ["--variant", variant]
@@ -760,14 +805,15 @@ def run(task, work_dir, key, *, model, base_url, context, max_output,
             # /private/var/folders — seatbelt only understands the resolved path.
             try:
                 profile = build_seatbelt_profile(
-                    [os.path.realpath(work_dir), os.path.realpath(runtime)])
+                    [work_dir, os.path.realpath(runtime)],
+                    protected_credential_paths())
             except ValueError as exc:
                 log("ERROR: cannot build sandbox profile: %s" % exc)
                 return 2
             prof_path = os.path.join(home, "profile.sb")
             with open(prof_path, "w") as pf:
                 pf.write(profile)
-            cmd = ["sandbox-exec", "-f", prof_path] + cmd
+            cmd = ["/usr/bin/sandbox-exec", "-f", prof_path] + cmd
         log("-> MiniMax agentic: model %s, dir %s%s"
             % (model, work_dir, " [sandboxed]" if sandbox else ""))
         result = run_with_timeout(cmd, env, timeout, retries)
@@ -807,7 +853,7 @@ def _writable_directory(name, parent_fd):
 
 
 def remove_temp_home(home):
-    """Remove the credential first, then make private runtime directories removable."""
+    """Entferne auch Laufzeitverzeichnisse mit geänderten Zugriffsrechten."""
     if os.path.islink(home):
         with contextlib.suppress(OSError):
             os.unlink(home)
@@ -817,10 +863,6 @@ def remove_temp_home(home):
             parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 with _writable_directory(name, parent_fd) as root_fd:
-                    # A later permission or I/O error in the runtime must not
-                    # leave the original credential behind.
-                    with contextlib.suppress(OSError):
-                        os.unlink("config.json", dir_fd=root_fd)
                     for _path, dirs, _files, directory_fd in os.fwalk(".", dir_fd=root_fd):
                         for child in dirs:
                             # O_NOFOLLOW rejects symlinks before any mode change.
@@ -831,7 +873,7 @@ def remove_temp_home(home):
         with contextlib.suppress(OSError, RecursionError):
             shutil.rmtree(home)
     if os.path.lexists(home):
-        log("ERROR: could not remove temporary credential directory: %s" % home)
+        log("ERROR: could not remove temporary runtime directory: %s" % home)
         return False
     return True
 
@@ -863,17 +905,17 @@ def main(argv=None):
     ap.add_argument("--sandbox", action="store_true",
                     help="macOS only: confine writes/deletes at the OS level to --dir and "
                          "the run's own temp dir (removed when the run ends)")
+    ap.add_argument("--edit-only", action="store_true",
+                    help="allow OpenCode to read and edit project files without shell tools")
     ap.add_argument("--key-command",
                     help="shell command that prints the API key (required for custom "
                          "--base-url; default MiniMax endpoint also tries $MINIMAX_API_KEY)")
     ap.add_argument("--variant", help="OpenCode agent variant (optional)")
     args = ap.parse_args(argv)
-    if not os.path.isdir(args.dir):
-        ap.error("--dir does not exist: %s" % args.dir)
-    args.dir = os.path.realpath(args.dir)
-    forbidden_dirs = {os.path.realpath(os.sep), os.path.realpath(os.path.expanduser("~"))}
-    if args.dir in forbidden_dirs:
-        ap.error("--dir must not be the filesystem root or your home directory: %s" % args.dir)
+    try:
+        args.dir = project_directory(args.dir)
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.retries < 0:
         ap.error("--retries must be at least 0")
     if args.timeout < 0:
@@ -891,8 +933,8 @@ def main(argv=None):
     if shutil.which("opencode") is None:
         log("ERROR: opencode was not found on PATH; install it and run 'opencode --version'")
         return 2
-    if args.sandbox and shutil.which("sandbox-exec") is None:
-        log("ERROR: sandbox-exec was not found on PATH")
+    if args.sandbox and not os.access("/usr/bin/sandbox-exec", os.X_OK):
+        log("ERROR: /usr/bin/sandbox-exec is not executable")
         return 2
     task = args.task if args.task is not None else sys.stdin.read().strip()
     if not task:
@@ -914,7 +956,7 @@ def main(argv=None):
                    model=args.model, base_url=args.base_url, context=args.context,
                    max_output=args.max_output, system_prompt=args.system_prompt,
                    timeout=args.timeout, retries=args.retries, sandbox=args.sandbox,
-                   variant=args.variant)
+                   variant=args.variant, edit_only=args.edit_only)
     finally:
         restore_termination_handlers(previous_handlers)
 

@@ -43,12 +43,17 @@ def main():
 
     # Stream an arbitrarily large agent-written diff instead of holding it in this trusted
     # review process's memory.
-    diff = subprocess.run(
+    with subprocess.Popen(
         common + ["diff", "--no-ext-diff", "--no-textconv", args.base, "--"],
-        env=env,
-    )
-    if diff.returncode not in (0, 1):
-        return 2
+        env=env, stdout=subprocess.PIPE,
+    ) as diff:
+        # Terminal-Steuerzeichen im Diff sollen die Anzeige vor der Freigabe nicht verändern.
+        controls = re.compile(rb"[\x00-\x08\x0b-\x1f\x7f]")
+        for chunk in iter(lambda: diff.stdout.read(65536), b""):
+            sys.stdout.buffer.write(controls.sub(lambda match: b"\\x%02x" % match[0][0], chunk))
+        if diff.wait() not in (0, 1):
+            return 2
+    sys.stdout.buffer.flush()
 
     status = subprocess.Popen(
         common + ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=traditional"],

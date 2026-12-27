@@ -18,13 +18,11 @@ opencode-minimax runs a coding task with MiniMax through [OpenCode](https://open
    ```
    The wrapper and the examples read this entry automatically.
 
-   **Runtime exposure:** OpenCode needs the credential in its generated configuration. During
-   each run, this wrapper therefore writes it in clear text to a mode-`0600` `config.json`
-   inside a private mode-`0700` system-temp directory named `opencode-minimax-*`. Normal exits
-   remove that directory, and so does an abort with Ctrl-C, `SIGTERM` or `SIGHUP`.
-   A hard crash, `SIGKILL`, or power loss can leave the temporary copy behind; inspect the
-   system temp directory and remove stale `opencode-minimax-*` directories if a run was
-   terminated that way.
+   **Runtime exposure:** The wrapper passes the generated configuration in OpenCode's
+   `OPENCODE_CONFIG_CONTENT` environment variable. It creates no credential file. The key is
+   available to OpenCode and can also be visible to its child processes through their inherited
+   environment. The private `opencode-minimax-*` runtime directory holds OpenCode's state and
+   is removed on normal exit, Ctrl-C, `SIGTERM` or `SIGHUP`.
 
    You can also supply `MINIMAX_API_KEY` in the process environment or use `--key-command` with a credential helper.
 
@@ -37,26 +35,24 @@ cd opencode-minimax
 
 ## Try the demo
 
-The demo copies a small project to a temporary worktree, asks OpenCode to fix a deliberately broken function and shows the diff.
+The demo copies a small project to a temporary worktree, asks OpenCode to fix a deliberately broken function with its file tools and shows the diff.
 
 ```bash
 examples/run-demo.sh
 ```
 
-What you'll see (real output, lightly trimmed):
+A successful run looks like this.
 
 ```console
 $ python3 test_calc.py
 FAIL: ZeroDivisionError: division by zero
 
-$ python3 ./minimax_agent.py --dir ./demo --sandbox \
+$ python3 ./minimax_agent.py --dir ./demo --sandbox --edit-only \
     "Fix average(): return 0.0 on empty input instead of raising. Keep it minimal."
 -> MiniMax agentic: model MiniMax-M3, dir ./demo [sandboxed]
 → Read calc.py
 → Read test_calc.py
 ← Edit calc.py
-$ python3 test_calc.py         # the model verifies its own fix
-OK
 
 == the change the agent made ==
  def average(numbers):
@@ -65,11 +61,11 @@ OK
 +        return 0.0
      return sum(numbers) / len(numbers)
 
-After reviewing the diff, run its test now? [y/N] y
+After reviewing the change above, run its test in the sandbox? [y/N] y
 OK
 ```
 
-The outer demo runs the resulting Python test only after you confirm. It clears inherited environment variables for that test, then provides `PATH`, `HOME` and `TMPDIR`. The test still executes with your account’s filesystem access.
+Review the diff and listed paths before confirming the test at the terminal prompt. The test uses a read-only worktree, private temporary directories, a minimal environment and no network access. It runs under Seatbelt on macOS and requires working `bubblewrap` and `/usr/bin/python3` on Linux. Without confirmation, the demo leaves the worktree for inspection.
 
 ## Use it on your own code
 
@@ -105,9 +101,9 @@ The [assistant instructions](examples/assistant-instructions.md) contain a templ
 ## Access and data
 
 - The review example gives OpenCode a read-only task in a temporary Git worktree. On macOS, the sandbox makes the shared Git directory read-only. Git commands that write there fail.
-- On macOS, `--sandbox` confines file writes to the selected folder and the run’s temporary runtime folder. The temporary credential file is outside those writable folders. OpenCode can read every file your account can read, including files outside the worktree. Network access remains available.
+- On macOS, `--sandbox` confines file writes to the selected folder and the run’s private runtime folder. Seatbelt also denies reading and writing common credential locations in your home directory, including SSH, GnuPG, AWS and Keychain files. OpenCode can still read other files outside the worktree and use the network.
 - Inspect the full diff and new files before applying a change or running generated code. The fix and demo scripts compare tracked files to the captured base commit, disable external diff and text conversion and list untracked and ignored paths.
-- Point `--dir` only at the project folder. Avoid your home directory or a parent folder that contains other projects or private files.
+- Point `--dir` at the project folder. The wrapper resolves symbolic links and rejects the filesystem root, home and its ancestors, and common shared system directories.
 - OpenCode inherits the caller’s environment. Start the wrapper with the variables needed by the task. OpenCode sends the task and code or other content it includes in requests to the configured model provider.
 
 <details>
@@ -143,7 +139,7 @@ real cause is the setup. `minimax_agent.py` handles all four for you:
    `--retries` is an explicit opt-in only for tasks whose startup cannot have side effects.
    Every attempt gets its own process group, and completion or abort — timeout, Ctrl-C,
    `SIGTERM`, `SIGHUP`, or even an exited OpenCode parent — removes remaining descendants
-   before the temporary config is removed.
+   before the temporary runtime directory is removed.
 
 When timeout supervision is enabled, stdout and stderr have separate, bounded
 forwarding. When a full buffer stops reads from the child, the silence timer
@@ -162,6 +158,7 @@ The less common controls are explicit CLI flags:
 | `--max-output` | `16384` | Output-token limit declared to OpenCode. |
 | `--system-prompt` | bundled `system-prompt.md` | Instruction file injected into the run. |
 | `--variant` | unset | Optional OpenCode agent variant. |
+| `--edit-only` | off | Allow project file tools and disable shell tools, project config and language servers. |
 
 </details>
 
@@ -219,3 +216,5 @@ and the AI Act's [provider definition](https://ai-act-service-desk.ec.europa.eu/
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+[Change history](CHANGELOG.md)
