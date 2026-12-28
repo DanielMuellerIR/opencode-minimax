@@ -2,6 +2,8 @@
 """Show one delegated worktree without trusting its .git file or Git config."""
 
 import argparse
+from pathlib import Path
+import stat
 import json
 import os
 import re
@@ -15,6 +17,7 @@ def main():
     parser.add_argument("--git-dir", required=True)
     parser.add_argument("--work-tree", required=True)
     parser.add_argument("--base", required=True)
+    parser.add_argument("--demo-snapshot", type=Path)
     args = parser.parse_args()
 
     if not os.path.isdir(args.git_dir):
@@ -44,7 +47,7 @@ def main():
     # Stream an arbitrarily large agent-written diff instead of holding it in this trusted
     # review process's memory.
     with subprocess.Popen(
-        common + ["diff", "--no-ext-diff", "--no-textconv", args.base, "--"],
+        common + ["diff", "--text", "--no-ext-diff", "--no-textconv", args.base, "--"],
         env=env, stdout=subprocess.PIPE,
     ) as diff:
         # Terminal-Steuerzeichen im Diff sollen die Anzeige vor der Freigabe nicht verändern.
@@ -88,6 +91,24 @@ def main():
     print("\n]")
     if status_rc != 0:
         return 2
+    if args.demo_snapshot:
+        # Der anschließende Test darf nur den tatsächlich gezeigten Quelltext
+        # und den unveränderten Test aus dem Ausgangscommit importieren.
+        test = subprocess.check_output(common + ["show", args.base + ":test_calc.py"], env=env)
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY
+        with os.fdopen(os.open(os.path.join(args.work_tree, "calc.py"), flags), "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                parser.error("calc.py must be a regular file")
+            code = source.read(1024 * 1024 + 1)
+        if len(code) > 1024 * 1024 or b"\0" in code:
+            parser.error("invalid or oversized demo source")
+        print("\n== exact demo source for the protected test ==")
+        for line in code.decode("utf-8").split("\n"):
+            print(ascii(line)[1:-1])
+        sys.stdout.flush()
+        args.demo_snapshot.mkdir(mode=0o700)
+        (args.demo_snapshot / "calc.py").write_bytes(code)
+        (args.demo_snapshot / "test_calc.py").write_bytes(test)
     return 0
 
 

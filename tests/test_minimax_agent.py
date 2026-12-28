@@ -143,6 +143,13 @@ class ApiKeyResolutionTests(unittest.TestCase):
         )
         proc.communicate.assert_called_once_with(timeout=minimax_agent.KEY_COMMAND_TIMEOUT)
 
+    def test_explicit_blank_command_never_falls_back(self):
+        with mock.patch.dict(os.environ, {"MINIMAX_API_KEY": "fixture"}), mock.patch.object(
+                minimax_agent.subprocess, "Popen") as start:
+            for command in ("", "  "):
+                self.assertIsNone(minimax_agent.get_api_key(command))
+            start.assert_not_called()
+
     def test_failed_key_command_never_falls_back_to_environment(self):
         proc = mock.Mock()
         proc.communicate.return_value = ("not-a-key\n", "secret diagnostic\n")
@@ -730,6 +737,16 @@ class TimeoutSemanticsTests(unittest.TestCase):
         self.assertEqual(result.stdout, bytes(range(256)) * 8192)
         self.assertEqual(result.stderr, b"stderr\x00" * 65536)
 
+    def test_binary_sink_that_accepts_no_bytes_fails(self):
+        class Blocked(io.RawIOBase):
+            def write(self, data):
+                return None
+
+        with mock.patch.object(minimax_agent.sys, "stdout", Blocked()), \
+                mock.patch.object(minimax_agent.sys, "stderr", io.BytesIO()):
+            rc = minimax_agent.run_with_timeout(self._helper("print(123)"), os.environ.copy(), 2, 0)
+        self.assertEqual(rc, minimax_agent.OUTPUT_ERROR)
+
     def test_binary_stream_without_fileno_preserves_bytes(self):
         with mock.patch.object(minimax_agent.sys, "stdout", io.BytesIO()) as out, \
                 mock.patch.object(minimax_agent.sys, "stderr", io.BytesIO()) as err:
@@ -780,6 +797,27 @@ class TimeoutSemanticsTests(unittest.TestCase):
         self.assertEqual(failure.exception.code, 143)
         kill_group.assert_called_once_with(proc)
         proc.wait.assert_not_called()
+
+    def test_second_signal_during_cleanup_handler_installation(self):
+        original = signal.signal
+        previous = minimax_agent.install_termination_handlers()
+        finished = []
+        def install(sig, handler):
+            if sig == signal.SIGINT:
+                signal.raise_signal(signal.SIGTERM)
+            return original(sig, handler)
+        try:
+            with self.assertRaises(SystemExit) as failure:
+                try:
+                    signal.raise_signal(signal.SIGHUP)
+                finally:
+                    with mock.patch.object(signal, "signal", side_effect=install):
+                        with minimax_agent._defer_termination_signals():
+                            finished.append(True)
+        finally:
+            minimax_agent.restore_termination_handlers(previous)
+        self.assertEqual(failure.exception.code, 128 + signal.SIGHUP)
+        self.assertEqual(finished, [True])
 
     def test_second_signal_does_not_skip_escalation_or_pipe_cleanup(self):
         proc = mock.Mock(pid=1234)
@@ -1114,6 +1152,16 @@ class CliValidationTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as raised:
                     minimax_agent.main(["--dir", path, "synthetic task"])
                 self.assertEqual(raised.exception.code, 2)
+
+    def test_home_alias_with_different_case_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            alias = Path(td) / "HOME"
+            if not alias.exists():
+                self.skipTest("case-sensitive filesystem")
+            with mock.patch.dict(os.environ, {"HOME": str(home)}), self.assertRaises(ValueError):
+                minimax_agent.project_directory(str(alias))
 
     def test_alias_to_home_parent_is_rejected_before_credentials_or_stdin(self):
         with tempfile.TemporaryDirectory() as td:

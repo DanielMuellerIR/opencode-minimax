@@ -65,7 +65,7 @@ After reviewing the change above, run its test in the sandbox? [y/N] y
 OK
 ```
 
-Review the diff and listed paths before confirming the test at the terminal prompt. The test uses a read-only worktree, private temporary directories, a minimal environment and no network access. It runs under Seatbelt on macOS and requires working `bubblewrap` and `/usr/bin/python3` on Linux. Without confirmation, the demo leaves the worktree for inspection.
+Review the diff and listed paths before confirming the test at the terminal prompt. The test uses a read-only copy of the displayed `calc.py` and the original test, private temporary directories, a minimal environment and no network access. It runs under Seatbelt on macOS and requires working `bubblewrap` and `/usr/bin/python3` on Linux. Without confirmation, the demo leaves the worktree for inspection.
 
 ## Use it on your own code
 
@@ -104,7 +104,7 @@ The [assistant instructions](examples/assistant-instructions.md) contain a templ
 - On macOS, `--sandbox` confines file writes to the selected folder and the run’s private runtime folder. Seatbelt also denies reading and writing common credential locations in your home directory, including SSH, GnuPG, AWS and Keychain files. OpenCode can still read other files outside the worktree and use the network.
 - Inspect the full diff and new files before applying a change or running generated code. The fix and demo scripts compare tracked files to the captured base commit, disable external diff and text conversion and list untracked and ignored paths.
 - Point `--dir` at the project folder. The wrapper resolves symbolic links and rejects the filesystem root, home and its ancestors, and common shared system directories.
-- OpenCode inherits the caller’s environment. Start the wrapper with the variables needed by the task. OpenCode sends the task and code or other content it includes in requests to the configured model provider.
+- By default OpenCode inherits the caller’s environment. In `--edit-only` mode, including the demo, only `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `SSL_CERT_FILE` and `SSL_CERT_DIR` are inherited. The wrapper supplies a private home directory and runtime settings. Start the wrapper with the variables needed by the task. OpenCode sends the task and code or other content it includes in requests to the configured model provider.
 
 <details>
 <summary><b>Under the hood — the four setup traps this solves</b> (optional; you don't need
@@ -182,6 +182,7 @@ ignored so their credential cannot leak to another provider. Use a provider-spec
 password manager command:
 ```bash
 python3 ./minimax_agent.py --dir ./my-project --sandbox \
+  --base-url https://api.example.com/v1 --model example-model \
   --key-command "security find-generic-password -a \"$USER\" -s my-other-key -w" "..."
 ```
 

@@ -69,7 +69,9 @@ def log(msg, stream=None):
         def write_notice():
             try:
                 if isinstance(stream, (io.BufferedIOBase, io.RawIOBase)):
-                    stream.write((msg + "\n").encode("utf-8", "replace"))
+                    data = (msg + "\n").encode("utf-8", "replace")
+                    if stream.write(data) != len(data):
+                        return
                     stream.flush()
                 else:
                     print(msg, file=stream, flush=True)
@@ -137,7 +139,10 @@ def get_api_key(key_command, base_url=DEFAULT_BASE_URL):
     A custom endpoint deliberately accepts only `--key-command`: provider-specific
     credentials must be selected explicitly rather than inheriting a MiniMax key.
     """
-    if key_command:
+    if key_command is not None:
+        if not key_command.strip():
+            log("ERROR: --key-command must not be empty")
+            return None
         proc = None
         try:
             with _defer_termination_signals():
@@ -233,8 +238,16 @@ def project_directory(path):
     shared = ("/Users", "/home", "/Volumes", "/Applications", "/Library", "/System",
               "/private", "/var", "/etc", "/tmp", "/var/tmp", "/var/folders",
               "/usr", "/opt", "/mnt", "/media", "/dev", "/proc", "/sys")
-    if (root == os.sep or root in {os.path.realpath(name) for name in shared}
-            or any(os.path.commonpath((root, home)) == root for home in account_homes())):
+    # Auf Dateisystemen ohne Unterscheidung der Schreibweise darf ein
+    # abweichend geschriebenes Home kein freigegebener Arbeitsordner werden.
+    forbidden = set(shared) | {os.sep}
+    for home in account_homes():
+        if os.path.isabs(home):
+            parent = os.path.realpath(home)
+            while parent != os.sep:
+                forbidden.add(parent)
+                parent = os.path.dirname(parent)
+    if any(os.path.isdir(folder) and os.path.samefile(root, folder) for folder in forbidden):
         raise ValueError("--dir must be a project folder below shared system and home directories: %s"
                          % root)
     return root
@@ -275,14 +288,20 @@ def install_termination_handlers():
     Python's default action for those signals stops the process immediately: no `finally`
     runs, so temporary runtime data stays on disk and OpenCode keeps working in the
     background. Raising SystemExit from the handler unwinds through the
-    cleanup paths instead. SIGINT (Ctrl-C) already raises KeyboardInterrupt and unwinds
-    the same way, so it needs no handler."""
+    cleanup paths instead. Keep the first interruption throughout cleanup."""
     previous = {}
+    stopping = False
 
     def bail_out(signum, _frame):
+        nonlocal stopping
+        if stopping:
+            return
+        stopping = True
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
         raise SystemExit(128 + signum)  # shell convention for "killed by signal N"
 
-    for name in ("SIGTERM", "SIGHUP"):
+    for name in ("SIGTERM", "SIGHUP", "SIGINT"):
         sig = getattr(signal, name, None)
         if sig is None:
             continue                       # not available on this platform
@@ -452,7 +471,7 @@ class _OutputChannel:
                 while chunk := source.read(OUTPUT_CHUNK):
                     data = decoder.decode(chunk) if decoder is not None else chunk
                     count = sink.write(data)
-                    if count is not None and count != len(data):
+                    if (binary or count is not None) and count != len(data):
                         raise OSError("short write")
                     sink.flush()
                     self.feedback.put(len(chunk))

@@ -44,16 +44,16 @@ echo
 
 echo "== the change the agent made =="
 "$python" -I -S -B "$here/_show-worktree-changes.py" \
-  --git-dir "$trusted_git_dir" --work-tree "$work" --base "$base_commit" </dev/null
+  --git-dir "$trusted_git_dir" --work-tree "$work" --base "$base_commit" --demo-snapshot "$demo_root/reviewed" </dev/null
 echo
 
-if [ -t 0 ]; then
+if [ -t 0 ] && [ -t 1 ]; then
   printf "After reviewing the change above, run its test in the sandbox? [y/N] "
   if IFS= read -r answer; then
     case "$answer" in
       y|Y|yes|YES)
         echo "== after: the protected test =="
-        "$python" -I -S -B "$here/_run-demo-test.py" "$work" </dev/null
+        "$python" -I -S -B "$here/_run-demo-test.py" "$demo_root/reviewed" </dev/null
         exit
         ;;
     esac

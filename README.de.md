@@ -65,7 +65,7 @@ After reviewing the change above, run its test in the sandbox? [y/N] y
 OK
 ```
 
-Prüfe den Diff und die aufgelisteten Pfade vor der Bestätigung am Terminal. Der Test läuft mit schreibgeschütztem Worktree, privaten Temp-Ordnern, minimaler Umgebung und ohne Netzwerkzugriff. Unter macOS nutzt er Seatbelt. Unter Linux braucht er funktionierendes `bubblewrap` und `/usr/bin/python3`. Ohne Bestätigung bleibt der Worktree zur Prüfung liegen.
+Prüfe den Diff und die aufgelisteten Pfade vor der Bestätigung am Terminal. Der Test läuft mit einer schreibgeschützten Kopie der angezeigten `calc.py` und dem ursprünglichen Test, privaten Temp-Ordnern, minimaler Umgebung und ohne Netzwerkzugriff. Unter macOS nutzt er Seatbelt. Unter Linux braucht er funktionierendes `bubblewrap` und `/usr/bin/python3`. Ohne Bestätigung bleibt der Worktree zur Prüfung liegen.
 
 ## Am eigenen Code nutzen
 
@@ -104,7 +104,7 @@ Die [Assistentenanweisungen](examples/assistant-instructions.md) enthalten eine 
 - Unter macOS begrenzt `--sandbox` Schreibzugriffe auf den gewählten Ordner und den privaten Laufzeitordner. Seatbelt sperrt auch Lese- und Schreibzugriffe auf gängige Speicherorte für Zugangsdaten im Home-Ordner, darunter SSH-, GnuPG-, AWS- und Schlüsselbunddateien. OpenCode kann weiter auf andere Dateien außerhalb des Worktrees und auf das Netzwerk zugreifen.
 - Prüfe den gesamten Diff und neue Dateien, bevor du Änderungen übernimmst oder Code ausführst. Fix- und Demo-Skript vergleichen die versionierten Dateien mit dem vorher erfassten Commit, schalten externe Diff-Werkzeuge und Textkonvertierung ab und listen unversionierte und ignorierte Pfade auf.
 - Wähle mit `--dir` den Projektordner. Der Wrapper löst Symlinks auf und lehnt die Dateisystemwurzel, den Home-Ordner samt seinen übergeordneten Ordnern und gängige gemeinsame Systemordner ab.
-- OpenCode übernimmt die Prozessumgebung. Starte den Wrapper mit den für die Aufgabe benötigten Variablen. OpenCode sendet die Aufgabe und in Anfragen einbezogenen Code oder weitere Inhalte an den eingestellten Modellanbieter.
+- Normalerweise übernimmt OpenCode die Prozessumgebung. Bei `--edit-only` und in der Demo übernimmt es nur `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `SSL_CERT_FILE` und `SSL_CERT_DIR`. Der Wrapper ergänzt ein privates Home-Verzeichnis und die Laufzeiteinstellungen. Starte den Wrapper mit den für die Aufgabe benötigten Variablen. OpenCode sendet die Aufgabe und in Anfragen einbezogenen Code oder weitere Inhalte an den eingestellten Modellanbieter.
 
 <details>
 <summary><b>Unter der Haube — die vier Einrichtungs-Fallen, die das löst</b> (optional; zum
@@ -185,6 +185,7 @@ damit ihr Credential nicht an einen anderen Provider gelangen kann. Dafür einen
 providerspezifischen Eintrag oder Passwort-Manager-Befehl verwenden:
 ```bash
 python3 ./minimax_agent.py --dir ./mein-projekt --sandbox \
+  --base-url https://api.example.com/v1 --model example-model \
   --key-command "security find-generic-password -a \"$USER\" -s mein-anderer-key -w" "..."
 ```
 

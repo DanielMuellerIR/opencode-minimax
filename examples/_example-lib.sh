@@ -3,10 +3,16 @@
 
 run_agent_supervised() {
   _agent_pid=""
+  _pending_signal=""
 
   _forward_agent_signal() {
     _signal="$1"
     _status="$2"
+    if [ -z "$_agent_pid" ]; then
+      _pending_signal="$_signal"
+      _pending_status="$_status"
+      return
+    fi
     # Complete the child's bounded cleanup before running our EXIT trap.
     trap '' INT TERM HUP
     if [ -n "$_agent_pid" ]; then
@@ -22,12 +28,15 @@ run_agent_supervised() {
   trap '_forward_agent_signal HUP 129' HUP
   "$here/_run-agent.sh" "$@" &
   _agent_pid=$!
+  if [ -n "$_pending_signal" ]; then
+    _forward_agent_signal "$_pending_signal" "$_pending_status"
+  fi
   set +e
   wait "$_agent_pid"
   _agent_status=$?
   set -e
-  _agent_pid=""
   trap - INT TERM HUP
+  _agent_pid=""
   return "$_agent_status"
 }
 
